@@ -158,13 +158,14 @@ impl AppView {
         let total = hops.len();
         let single_hop_count = model.nodes.iter().filter(|n| !n.is_chain()).count();
 
+        let transport_issue = model.chain_draft_transport_issue(hops);
         let mut hop_list = div().flex().flex_col().gap_1p5().w_full();
         for (index, slot) in hops.iter().enumerate() {
             let role = hop_role_label(index, total, lang);
             let can_up = index > 0 && can_swap_hops(hops, index - 1);
             let can_down = can_swap_hops(hops, index);
             let can_remove = total > 2;
-            let (picker_label, is_placeholder, is_warn) = match slot {
+            let (picker_label, is_placeholder, mut is_warn) = match slot {
                 Some(hop) => {
                     let (label, warn) =
                         format_hop_label(hop, model, self.hide_ips, &suffixes, lang);
@@ -182,6 +183,12 @@ impl AppView {
                     false,
                 ),
             };
+            if transport_issue
+                .as_ref()
+                .is_some_and(|issue| issue.prev_index == index)
+            {
+                is_warn = true;
+            }
 
             hop_list = hop_list.child(
                 div()
@@ -339,6 +346,14 @@ impl AppView {
             (chosen.len() >= 2).then(|| chosen.join(" ──▶ "))
         };
         let trailing_udp = has_trailing_udp_hop(model, hops);
+        let transport_issue_text = transport_issue.map(|issue| {
+            if lang == Language::Zh {
+                issue.message_zh()
+            } else {
+                issue.message_en()
+            }
+        });
+        let show_udp_info = transport_issue_text.is_none() && trailing_udp;
 
         div()
             .flex()
@@ -424,7 +439,7 @@ impl AppView {
                         )),
                 )
             })
-            .when(trailing_udp, |d| {
+            .when_some(transport_issue_text, |d, message| {
                 d.child(
                     div()
                         .flex()
@@ -442,10 +457,39 @@ impl AppView {
                                 .size(px(14.))
                                 .flex_shrink_0(),
                         )
-                        .child(self.tr(
-                            "使用 UDP 的跳点需要前一跳能向其服务器端口转发 UDP。",
-                            "A hop that uses UDP requires the preceding hop to forward UDP to its server port.",
-                        )),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .whitespace_normal()
+                                .child(message),
+                        ),
+                )
+            })
+            .when(show_udp_info, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(p.row_bg())
+                        .border_1()
+                        .border_color(p.border.opacity(0.6))
+                        .text_xs()
+                        .text_color(p.muted_fg)
+                        .child(Icon::new(IconName::Info).size(px(14.)).flex_shrink_0())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .whitespace_normal()
+                                .child(self.tr(
+                                    "包含 UDP/QUIC 跳点：当前配置支持 UDP 转发，请同时确认上游代理服务端与防火墙允许转发 UDP 流量。",
+                                    "Includes a UDP/QUIC hop: this chain supports UDP forwarding; also ensure the upstream server and firewall allow UDP relay.",
+                                )),
+                        ),
                 )
             })
             .child(div().text_xs().text_color(p.muted_fg).child(self.tr(
@@ -591,5 +635,32 @@ mod tests {
                 Some(ChainHop::Node(tuic.id)),
             ],
         ));
+    }
+
+    #[test]
+    fn draft_transport_issue_distinguishes_valid_socks_hy2_from_ssh_relay() {
+        let mut model = AppModel::new("fixture");
+        let socks = Node::new("Local-SOCKS", Protocol::Socks, "127.0.0.1", 1080);
+        let ssh = Node::new("SSH-Relay", Protocol::Ssh, "203.0.113.10", 22);
+        let hy2 = Node::new("JP-Hy2", Protocol::Hysteria2, "203.0.113.20", 443);
+        model.add_nodes([socks.clone(), ssh.clone(), hy2.clone()]);
+
+        let valid = [
+            Some(ChainHop::Node(socks.id.clone())),
+            Some(ChainHop::Node(hy2.id.clone())),
+        ];
+        assert!(super::has_trailing_udp_hop(&model, &valid));
+        assert!(model.chain_draft_transport_issue(&valid).is_none());
+
+        let invalid = [
+            Some(ChainHop::Node(socks.id)),
+            Some(ChainHop::Node(ssh.id)),
+            Some(ChainHop::Node(hy2.id)),
+        ];
+        let issue = model
+            .chain_draft_transport_issue(&invalid)
+            .expect("SSH relay cannot forward Hysteria2 UDP");
+        assert_eq!(issue.prev_index, 1);
+        assert!(issue.message_zh().contains("SSH"));
     }
 }

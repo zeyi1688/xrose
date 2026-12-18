@@ -4272,7 +4272,11 @@ impl AppService {
                 web_clean: ServiceCheckResult::new(if idx % 7 == 6 { S::Limited } else { S::Pass }),
                 scholar: ServiceCheckResult::new(if idx % 4 == 3 { S::Limited } else { S::Pass }),
                 dev_hub: ServiceCheckResult::new(S::Pass),
-                udp_stun: ServiceCheckResult::new(if node.udp { S::Pass } else { S::Blocked }),
+                udp_stun: ServiceCheckResult::new(if node.can_relay_udp() {
+                    S::Pass
+                } else {
+                    S::Blocked
+                }),
             };
             let _ = self.inner.store.save_reachability(&node.id, None, &report);
             self.inner.health.lock().set_reachability(&node.id, report);

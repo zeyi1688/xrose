@@ -7,7 +7,7 @@ pub mod mesh_mode;
 pub mod node;
 pub mod route;
 pub mod vpn;
-pub use chain::{ChainHopSummary, MAX_CHAIN_HOPS};
+pub use chain::{ChainHopSummary, ChainTransportIssue, MAX_CHAIN_HOPS};
 pub use vpn::{OpenConnectOptions, OpenVpnOptions, VpnCertificates};
 
 pub use dns::{DnsConfig, DnsServer, DnsServerType};
@@ -18,7 +18,7 @@ pub use node::{
     MasqueOptions, MultiplexOptions, MultiplexProtocol, NaiveOptions, Network, Node, NodeDraft,
     NodeSource, NodeSwitchPolicy, OutboundGroup, Protocol, RealityOptions, ShadowtlsInnerProtocol,
     ShadowtlsOptions, SnellOptions, SshOptions, SwitchMode, TlsOptions, Transport, TransportKind,
-    WireguardOptions, XhttpMode,
+    UdpRelayCapability, WireguardOptions, XhttpMode,
 };
 pub use route::{
     DomainStrategy, Matchers, Placement, RouteAction, RouteActionKind, RoutePreset, RouteRule,

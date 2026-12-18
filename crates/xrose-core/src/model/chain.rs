@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
 
-use super::{AppModel, ChainHop, CoreKind, Node, OutboundGroup};
+use super::{AppModel, ChainHop, CoreKind, Node, OutboundGroup, Protocol, UdpRelayCapability};
 
 pub const MAX_CHAIN_HOPS: usize = 8;
 
@@ -29,7 +29,189 @@ pub struct ChainHopSummary {
     pub disabled: bool,
 }
 
+/// Concrete UDP transport incompatibility detected between chain hops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainTransportIssue {
+    /// 0-based index of the preceding hop that must forward UDP.
+    pub prev_index: usize,
+    /// 0-based index of the downstream hop whose UDP transport requires upstream UDP.
+    pub target_index: usize,
+    /// Display name of the preceding hop (node or outbound group).
+    pub prev_name: String,
+    /// Protocol of the preceding hop when it is a concrete node.
+    pub prev_protocol: Option<Protocol>,
+    /// Why the preceding hop cannot relay UDP (`None` when the hop is an outbound group).
+    pub prev_capability: Option<UdpRelayCapability>,
+    /// Display name of the downstream hop requiring UDP.
+    pub target_name: String,
+    /// Protocol of the downstream hop requiring UDP.
+    pub target_protocol: Protocol,
+    /// Server port of the downstream hop requiring UDP.
+    pub target_port: u16,
+    /// 0-based index of an intermediate native-UDP relay (for example SOCKS5 without UoT)
+    /// that propagates the UDP requirement to `prev_index`, if any.
+    pub relay_index: Option<usize>,
+}
+
+impl ChainTransportIssue {
+    /// Concise Chinese error describing which hop failed, why, and how to fix it.
+    pub fn message_zh(&self) -> String {
+        let target_hop = self.target_index + 1;
+        let prev_hop = self.prev_index + 1;
+        let target_proto = self.target_protocol.display_name();
+        let head = match self.relay_index {
+            Some(relay) => format!(
+                "第 {target_hop} 跳 {target_proto} 需要 UDP/{}（经第 {} 跳原生 SOCKS5 UDP 转发）",
+                self.target_port,
+                relay + 1
+            ),
+            None => format!(
+                "第 {target_hop} 跳 {target_proto} 需要 UDP/{}",
+                self.target_port
+            ),
+        };
+        let uot_hint = if self.relay_index.is_some() {
+            "，或在中间 SOCKS 节点开启 UDP over TCP"
+        } else {
+            ""
+        };
+        match self.prev_capability {
+            Some(UdpRelayCapability::ProtocolUnsupported) => {
+                let prev_proto = self
+                    .prev_protocol
+                    .map(|p| p.display_name())
+                    .unwrap_or("TCP");
+                format!(
+                    "{head}，但第 {prev_hop} 跳“{}”使用 {prev_proto} 协议，仅支持 TCP、不支持转发 UDP；请更换支持 UDP 的节点{uot_hint}",
+                    self.prev_name
+                )
+            }
+            Some(UdpRelayCapability::Disabled) => format!(
+                "{head}，但第 {prev_hop} 跳“{}”未启用 UDP 转发；请编辑该节点开启 UDP 或更换节点{uot_hint}",
+                self.prev_name
+            ),
+            Some(UdpRelayCapability::RequiresUdpOverTcp) => format!(
+                "{head}，但第 {prev_hop} 跳“{}”使用 NaiveProxy 且未开启 UDP over TCP；请编辑该节点开启 UoT 或更换节点{uot_hint}",
+                self.prev_name
+            ),
+            Some(UdpRelayCapability::RequiresInnerProtocol) => format!(
+                "{head}，但第 {prev_hop} 跳“{}”为未配置内层协议的 ShadowTLS，不支持转发 UDP；请更换支持 UDP 的节点{uot_hint}",
+                self.prev_name
+            ),
+            None => format!(
+                "{head}，但第 {prev_hop} 跳出站组“{}”中没有可转发 UDP 的可用节点；请调整出站组成员或更换跳点{uot_hint}",
+                self.prev_name
+            ),
+            Some(UdpRelayCapability::Enabled) => {
+                format!("{head}，请为第 {prev_hop} 跳选择可转发 UDP 的节点")
+            }
+        }
+    }
+
+    /// Concise English error describing which hop failed, why, and how to fix it.
+    pub fn message_en(&self) -> String {
+        let target_hop = self.target_index + 1;
+        let prev_hop = self.prev_index + 1;
+        let target_proto = self.target_protocol.display_name();
+        let head = match self.relay_index {
+            Some(relay) => format!(
+                "Hop {target_hop} ({target_proto}) needs UDP/{} (via native SOCKS5 UDP on hop {})",
+                self.target_port,
+                relay + 1
+            ),
+            None => format!(
+                "Hop {target_hop} ({target_proto}) needs UDP/{}",
+                self.target_port
+            ),
+        };
+        let uot_hint = if self.relay_index.is_some() {
+            " or enable UDP over TCP on the intermediate SOCKS hop"
+        } else {
+            ""
+        };
+        match self.prev_capability {
+            Some(UdpRelayCapability::ProtocolUnsupported) => {
+                let prev_proto = self
+                    .prev_protocol
+                    .map(|p| p.display_name())
+                    .unwrap_or("TCP");
+                format!(
+                    "{head}, but hop {prev_hop} \"{}\" uses {prev_proto}, which only supports TCP and cannot forward UDP. Choose a UDP-capable node{uot_hint}.",
+                    self.prev_name
+                )
+            }
+            Some(UdpRelayCapability::Disabled) => format!(
+                "{head}, but UDP forwarding is disabled on hop {prev_hop} \"{}\". Enable UDP on that node, choose another node{uot_hint}.",
+                self.prev_name
+            ),
+            Some(UdpRelayCapability::RequiresUdpOverTcp) => format!(
+                "{head}, but hop {prev_hop} \"{}\" uses NaiveProxy without UDP over TCP. Enable UoT on that node, choose another node{uot_hint}.",
+                self.prev_name
+            ),
+            Some(UdpRelayCapability::RequiresInnerProtocol) => format!(
+                "{head}, but hop {prev_hop} \"{}\" is a bare ShadowTLS hop without an inner protocol and cannot forward UDP. Choose a UDP-capable node{uot_hint}.",
+                self.prev_name
+            ),
+            None => format!(
+                "{head}, but outbound group \"{}\" at hop {prev_hop} has no enabled UDP-capable member. Adjust group members or choose another hop{uot_hint}.",
+                self.prev_name
+            ),
+            Some(UdpRelayCapability::Enabled) => {
+                format!("{head}. Choose a UDP-capable node for hop {prev_hop}.")
+            }
+        }
+    }
+}
+
 impl AppModel {
+    fn downstream_udp_requirement<'a>(
+        &'a self,
+        hops: &[Option<&ChainHop>],
+        prev_index: usize,
+    ) -> Option<(usize, &'a Node, Option<usize>)> {
+        let mut relay_index = None;
+        for (idx, slot) in hops.iter().enumerate().skip(prev_index + 1) {
+            let Some(ChainHop::Node(id)) = slot else {
+                return None;
+            };
+            let node = self.node(id)?;
+            if node.uses_udp_transport() {
+                return Some((idx, node, relay_index));
+            }
+            if node.requires_upstream_udp_for_udp_relay() {
+                if relay_index.is_none() {
+                    relay_index = Some(idx);
+                }
+                continue;
+            }
+            return None;
+        }
+        None
+    }
+
+    fn node_can_relay_udp_for_entry(&self, node: &Node) -> bool {
+        if !node.is_chain() {
+            return node.can_relay_udp();
+        }
+        // A chain inside an entry group can relay UDP only if its landing hop can
+        // relay UDP and any trailing native-UDP hops back to its first hop can too.
+        for (idx, hop) in node.chain_hops.iter().enumerate().rev() {
+            let ChainHop::Node(id) = hop else {
+                return false;
+            };
+            let Some(hop_node) = self.node(id) else {
+                return false;
+            };
+            if !hop_node.can_relay_udp() {
+                return false;
+            }
+            if idx == 0 || !hop_node.requires_upstream_udp_for_udp_relay() {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn chain_entry_allows(&self, hops: &[ChainHop], id: &str) -> bool {
         if hops
             .iter()
@@ -41,13 +223,15 @@ impl AppModel {
         let Some(ChainHop::Node(next)) = hops.get(1) else {
             return false;
         };
-        self.node(next).is_some_and(|next| {
-            !next.uses_udp_transport()
-                || self
-                    .node(id)
-                    .and_then(|n| self.chain_exit_node(n))
-                    .is_some_and(Node::can_relay_udp)
-        })
+        if self.node(next).is_none() {
+            return false;
+        }
+        let refs: Vec<Option<&ChainHop>> = hops.iter().map(Some).collect();
+        if self.downstream_udp_requirement(&refs, 0).is_none() {
+            return true;
+        }
+        self.node(id)
+            .is_some_and(|n| self.node_can_relay_udp_for_entry(n))
     }
 
     pub(crate) fn needs_filtered_chain_entry(&self, chain: &Node, group: &OutboundGroup) -> bool {
@@ -58,34 +242,104 @@ impl AppModel {
                 .any(|id| !self.chain_entry_allows(&chain.chain_hops, id))
     }
 
-    /// A hop's transport is carried by its immediate predecessor. A TCP tunnel
-    /// can itself carry a later hop's UDP datagrams.
-    pub(crate) fn validate_chain_transports(&self, hops: &[ChainHop]) -> Result<()> {
-        for (i, pair) in hops.windows(2).enumerate() {
-            let ChainHop::Node(id) = &pair[1] else {
+    /// Returns whether `slot_index` in a partially filled chain editor draft must
+    /// forward UDP datagrams for downstream hops.
+    pub fn chain_draft_slot_needs_udp(&self, hops: &[Option<ChainHop>], slot_index: usize) -> bool {
+        let refs: Vec<Option<&ChainHop>> = hops.iter().map(Option::as_ref).collect();
+        self.downstream_udp_requirement(&refs, slot_index).is_some()
+    }
+
+    /// Detects the first UDP transport incompatibility in a partially filled chain draft.
+    pub fn chain_draft_transport_issue(
+        &self,
+        hops: &[Option<ChainHop>],
+    ) -> Option<ChainTransportIssue> {
+        let refs: Vec<Option<&ChainHop>> = hops.iter().map(Option::as_ref).collect();
+        self.find_transport_issue(&refs, None)
+    }
+
+    /// Detects the first UDP transport incompatibility in a complete hop sequence.
+    pub fn chain_transport_issue(&self, hops: &[ChainHop]) -> Option<ChainTransportIssue> {
+        let refs: Vec<Option<&ChainHop>> = hops.iter().map(Some).collect();
+        self.find_transport_issue(&refs, Some(hops))
+    }
+
+    fn find_transport_issue(
+        &self,
+        hops: &[Option<&ChainHop>],
+        concrete_hops: Option<&[ChainHop]>,
+    ) -> Option<ChainTransportIssue> {
+        for prev_index in 0..hops.len().saturating_sub(1) {
+            let Some((target_index, target_node, relay_index)) =
+                self.downstream_udp_requirement(hops, prev_index)
+            else {
                 continue;
             };
-            let Some(next) = self.node(id).filter(|n| n.uses_udp_transport()) else {
+            let Some(prev_hop) = hops[prev_index] else {
                 continue;
             };
-            let incompatible = match &pair[0] {
-                ChainHop::Node(id) => self.node(id).is_some_and(|n| !n.can_relay_udp()),
-                ChainHop::Group(id) => self.group(id).is_some_and(|group| {
-                    !group.members.iter().any(|mid| {
-                        self.node(mid).is_some_and(|n| n.enabled)
-                            && self.chain_entry_allows(hops, mid)
-                    })
-                }),
-            };
-            if incompatible {
-                return Err(Error::config(format!(
-                    "第 {} 跳 {} 需要 UDP/{}，请为第 {} 跳选择可转发 UDP 的节点",
-                    i + 2,
-                    next.protocol.display_name(),
-                    next.port,
-                    i + 1
-                )));
+            match prev_hop {
+                ChainHop::Node(id) => {
+                    if let Some(prev_node) = self.node(id) {
+                        let capability = prev_node.udp_relay_capability();
+                        if capability != UdpRelayCapability::Enabled {
+                            return Some(ChainTransportIssue {
+                                prev_index,
+                                target_index,
+                                prev_name: prev_node.name.clone(),
+                                prev_protocol: Some(prev_node.protocol),
+                                prev_capability: Some(capability),
+                                target_name: target_node.name.clone(),
+                                target_protocol: target_node.protocol,
+                                target_port: target_node.port,
+                                relay_index,
+                            });
+                        }
+                    }
+                }
+                ChainHop::Group(gid) => {
+                    if let Some(group) = self.group(gid) {
+                        let has_udp_member = group.members.iter().any(|mid| {
+                            self.node(mid).is_some_and(|n| {
+                                if !n.enabled {
+                                    return false;
+                                }
+                                if let Some(full) = concrete_hops {
+                                    self.chain_entry_allows(full, mid)
+                                } else {
+                                    let dup = hops.iter().skip(1).any(
+                                        |h| matches!(h, Some(ChainHop::Node(nid)) if nid == mid),
+                                    );
+                                    !dup && self.node_can_relay_udp_for_entry(n)
+                                }
+                            })
+                        });
+                        if !has_udp_member {
+                            return Some(ChainTransportIssue {
+                                prev_index,
+                                target_index,
+                                prev_name: group.name.clone(),
+                                prev_protocol: None,
+                                prev_capability: None,
+                                target_name: target_node.name.clone(),
+                                target_protocol: target_node.protocol,
+                                target_port: target_node.port,
+                                relay_index,
+                            });
+                        }
+                    }
+                }
             }
+        }
+        None
+    }
+
+    /// A hop's transport is carried by its predecessor. TCP-encapsulating tunnels
+    /// can carry a later hop's UDP datagrams over TCP, whereas native SOCKS5 UDP
+    /// ASSOCIATE (without UoT) requires upstream UDP as well.
+    pub(crate) fn validate_chain_transports(&self, hops: &[ChainHop]) -> Result<()> {
+        if let Some(issue) = self.chain_transport_issue(hops) {
+            return Err(Error::config(issue.message_zh()));
         }
         Ok(())
     }
@@ -780,5 +1034,114 @@ mod tests {
         model.group_mut(&group.id).unwrap().members = vec![a.id.clone()];
         assert!(!model.node_usable_with(&chain, CoreKind::SingBox));
         assert!(model.resolve_probe_hops(&chain, CoreKind::SingBox).is_err());
+    }
+
+    #[test]
+    fn reports_specific_udp_reason_and_native_socks_upstream_requirement() {
+        let mut model = AppModel::new("fixture");
+        let mut socks_udp = Node::new("Local-SOCKS", Protocol::Socks, "127.0.0.1", 1080);
+        socks_udp.udp = true;
+        let mut socks_tcp = Node::new("Local-SOCKS-TCP", Protocol::Socks, "127.0.0.1", 1081);
+        socks_tcp.udp = false;
+        let mut socks_uot = Node::new("Local-SOCKS-UoT", Protocol::Socks, "127.0.0.1", 1082);
+        socks_uot.udp = true;
+        socks_uot.udp_over_tcp = true;
+        let mut ssh = Node::new("SSH-Relay", Protocol::Ssh, "203.0.113.20", 22);
+        // Simulate legacy persisted config that stored udp=true on an SSH node.
+        ssh.udp = true;
+        let http = Node::new("HTTP-Relay", Protocol::Http, "203.0.113.21", 8080);
+        let naive = Node::new("Naive-Relay", Protocol::Naive, "203.0.113.22", 443);
+        let hy2 = Node::new("JP-Hy2", Protocol::Hysteria2, "203.0.113.30", 443);
+        model.add_nodes([
+            socks_udp.clone(),
+            socks_tcp.clone(),
+            socks_uot.clone(),
+            ssh.clone(),
+            http.clone(),
+            naive.clone(),
+            hy2.clone(),
+        ]);
+        let via = |node: &Node| ChainHop::Node(node.id.clone());
+
+        // Direct SOCKS(UDP on) -> Hysteria2 is valid and has no transport issue.
+        let valid = [via(&socks_udp), via(&hy2)];
+        assert!(model.chain_transport_issue(&valid).is_none());
+        assert!(
+            model
+                .validate_chain_draft(None, "Socks->Hy2", &valid)
+                .is_ok()
+        );
+
+        // SOCKS -> SSH -> Hysteria2 fails with an explicit SSH TCP-only explanation on hop 2.
+        let via_ssh = [via(&socks_udp), via(&ssh), via(&hy2)];
+        let ssh_issue = model
+            .chain_transport_issue(&via_ssh)
+            .expect("SSH hop cannot carry Hysteria2 UDP");
+        assert_eq!(ssh_issue.prev_index, 1);
+        assert_eq!(ssh_issue.target_index, 2);
+        assert_eq!(ssh_issue.relay_index, None);
+        assert_eq!(
+            ssh_issue.prev_capability,
+            Some(UdpRelayCapability::ProtocolUnsupported)
+        );
+        assert!(ssh_issue.message_zh().contains("SSH"));
+        assert!(ssh_issue.message_zh().contains("仅支持 TCP"));
+        assert!(ssh_issue.message_en().contains("SSH"));
+
+        // SOCKS(UDP off) -> Hysteria2 reports that UDP is disabled on hop 1.
+        let disabled = [via(&socks_tcp), via(&hy2)];
+        let disabled_issue = model
+            .chain_transport_issue(&disabled)
+            .expect("disabled UDP on SOCKS cannot carry Hysteria2");
+        assert_eq!(disabled_issue.prev_index, 0);
+        assert_eq!(
+            disabled_issue.prev_capability,
+            Some(UdpRelayCapability::Disabled)
+        );
+        assert!(disabled_issue.message_zh().contains("未启用 UDP 转发"));
+
+        // Naive(no UoT) -> Hysteria2 reports the UoT requirement.
+        let naive_chain = [via(&naive), via(&hy2)];
+        let naive_issue = model
+            .chain_transport_issue(&naive_chain)
+            .expect("Naive without UoT cannot carry Hysteria2");
+        assert_eq!(
+            naive_issue.prev_capability,
+            Some(UdpRelayCapability::RequiresUdpOverTcp)
+        );
+        assert!(naive_issue.message_zh().contains("UDP over TCP"));
+
+        // HTTP -> native SOCKS5 (no UoT) -> Hysteria2 requires upstream UDP because
+        // SOCKS5 UDP ASSOCIATE dials UDP directly through hop 1.
+        let http_socks_hy2 = [via(&http), via(&socks_udp), via(&hy2)];
+        let propagated = model
+            .chain_transport_issue(&http_socks_hy2)
+            .expect("native SOCKS5 UDP relay requires UDP on hop 1");
+        assert_eq!(propagated.prev_index, 0);
+        assert_eq!(propagated.target_index, 2);
+        assert_eq!(propagated.relay_index, Some(1));
+        assert!(propagated.message_zh().contains("原生 SOCKS5 UDP 转发"));
+        assert!(propagated.message_zh().contains("UDP over TCP"));
+
+        // Enabling UoT on the intermediate SOCKS hop lets HTTP carry it over TCP.
+        let http_socks_uot_hy2 = [via(&http), via(&socks_uot), via(&hy2)];
+        assert!(model.chain_transport_issue(&http_socks_uot_hy2).is_none());
+        assert!(
+            model
+                .validate_chain_draft(None, "HTTP->SOCKS(UoT)->Hy2", &http_socks_uot_hy2)
+                .is_ok()
+        );
+
+        // Partial draft helpers reflect slot UDP requirements accurately.
+        let draft = [Some(via(&http)), Some(via(&socks_udp)), Some(via(&hy2))];
+        assert!(model.chain_draft_slot_needs_udp(&draft, 0));
+        assert!(model.chain_draft_slot_needs_udp(&draft, 1));
+        assert!(!model.chain_draft_slot_needs_udp(&draft, 2));
+        assert_eq!(model.chain_draft_transport_issue(&draft), Some(propagated));
+
+        let draft_uot = [Some(via(&http)), Some(via(&socks_uot)), Some(via(&hy2))];
+        assert!(!model.chain_draft_slot_needs_udp(&draft_uot, 0));
+        assert!(model.chain_draft_slot_needs_udp(&draft_uot, 1));
+        assert!(model.chain_draft_transport_issue(&draft_uot).is_none());
     }
 }

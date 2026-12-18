@@ -387,14 +387,14 @@ impl AppService {
                         };
                         let result = match service.http_probe_route(&target, core) {
                             Ok(current) if current == route => {
-                                let udp_enabled = route.udp_enabled();
+                                let udp_capability = route.udp_relay_capability();
                                 let store = service.inner.store.clone();
                                 crate::runtime::reachability::probe_reachability_route(
                                     &binary,
                                     core,
                                     &route,
                                     bypass_tun,
-                                    udp_enabled,
+                                    udp_capability,
                                     force_refresh,
                                     Some(&url),
                                     latency_mode,

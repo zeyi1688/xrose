@@ -150,8 +150,15 @@ impl ManualNodeForm {
                 state.set_value(protocol.default_port().to_string(), window, cx)
             });
         }
+        let prev_supports_udp = self.protocol.supports_udp_relay();
         self.protocol = protocol;
+        if !protocol.supports_udp_relay() {
+            self.udp = false;
+        } else if !prev_supports_udp {
+            self.udp = true;
+        }
         if protocol.is_vpn()
+            || protocol.is_plain_proxy()
             || matches!(
                 protocol,
                 Protocol::Wireguard | Protocol::Ssh | Protocol::Snell
@@ -185,10 +192,16 @@ impl ManualNodeForm {
             self.transport = TransportKind::Tcp;
         } else if matches!(
             protocol,
-            Protocol::Wireguard | Protocol::Ssh | Protocol::Snell
+            Protocol::Wireguard
+                | Protocol::Ssh
+                | Protocol::Snell
+                | Protocol::Socks
+                | Protocol::Http
         ) {
             self.tls = false;
             self.transport = TransportKind::Tcp;
+        } else if protocol == Protocol::Shadowsocks {
+            self.tls = false;
         }
     }
 
@@ -515,6 +528,8 @@ impl AppView {
                 | Protocol::Ssh
                 | Protocol::Snell
                 | Protocol::Masque
+                | Protocol::Socks
+                | Protocol::Http
                 | Protocol::Wireguard
                 | Protocol::Openvpn
                 | Protocol::Openconnect
@@ -968,19 +983,53 @@ impl AppView {
                     .flex_col()
                     .gap_2()
                     .when(!protocol.is_vpn(), |d| {
-                        d.child(dialog_control_row(
-                            &p,
-                            self.tr("UDP 转发", "UDP"),
-                            self.tr(
-                                "允许通过该节点转发 UDP 流量。",
-                                "Forward UDP traffic through this node.",
-                            ),
-                            toggle("manual-udp", self.tr("启用 UDP", "Enable UDP"), udp)
-                                .on_change(cx.listener(|this, checked, _, cx| {
-                                    this.manual_form.udp = *checked;
-                                    cx.notify();
-                                })),
-                        ))
+                        if protocol.supports_udp_relay() {
+                            let desc = match protocol {
+                                Protocol::Naive => self.tr(
+                                    "允许通过该节点转发 UDP 流量；NaiveProxy 需同时开启 UDP over TCP 才生效。",
+                                    "Forward UDP traffic; NaiveProxy also requires UDP over TCP to relay UDP.",
+                                ),
+                                Protocol::Shadowtls => self.tr(
+                                    "允许通过该节点转发 UDP 流量；需配置内层代理协议后才可转发 UDP。",
+                                    "Forward UDP traffic; requires an inner proxy protocol to relay UDP.",
+                                ),
+                                _ => self.tr(
+                                    "允许通过该节点转发 UDP 流量。",
+                                    "Forward UDP traffic through this node.",
+                                ),
+                            };
+                            d.child(dialog_control_row(
+                                &p,
+                                self.tr("UDP 转发", "UDP"),
+                                desc,
+                                toggle("manual-udp", self.tr("启用 UDP", "Enable UDP"), udp)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        this.manual_form.udp = *checked;
+                                        cx.notify();
+                                    })),
+                            ))
+                        } else {
+                            let desc = if self.lang() == xrose_core::settings::Language::Zh {
+                                format!(
+                                    "{} 协议仅支持 TCP，不支持转发 UDP 流量。",
+                                    protocol.display_name()
+                                )
+                            } else {
+                                format!(
+                                    "{} only supports TCP and cannot forward UDP traffic.",
+                                    protocol.display_name()
+                                )
+                            };
+                            d.child(dialog_control_row(
+                                &p,
+                                self.tr("UDP 转发", "UDP"),
+                                desc,
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted_fg)
+                                    .child(self.tr("仅支持 TCP", "TCP only")),
+                            ))
+                        }
                     })
                     .child(dialog_field(
                         &p,

@@ -664,6 +664,8 @@ impl AppView {
                     }
                 }
                 let single_nodes: Vec<_> = model.nodes.iter().filter(|n| !n.is_chain()).collect();
+                let slot_needs_udp =
+                    model.chain_draft_slot_needs_udp(&self.chain_form.hops, slot_index);
                 if single_nodes.is_empty() {
                     menu = menu.label(self.tr("暂无可选节点", "No nodes available"));
                 } else {
@@ -673,6 +675,23 @@ impl AppView {
                         let duplicate = other_chosen_nodes.contains(node.id.as_str());
                         let mesh_disallowed = slot_index > 0 && node.is_mesh_gateway();
                         let name = super::nodes::display_node_name(node, self.hide_ips, &suffixes);
+                        let udp_note = if slot_needs_udp {
+                            match node.udp_relay_capability() {
+                                xrose_core::model::UdpRelayCapability::Enabled => None,
+                                xrose_core::model::UdpRelayCapability::Disabled => {
+                                    Some(self.tr("未启用 UDP", "UDP off"))
+                                }
+                                xrose_core::model::UdpRelayCapability::ProtocolUnsupported
+                                | xrose_core::model::UdpRelayCapability::RequiresInnerProtocol => {
+                                    Some(self.tr("不支持 UDP", "No UDP"))
+                                }
+                                xrose_core::model::UdpRelayCapability::RequiresUdpOverTcp => {
+                                    Some(self.tr("需开启 UoT", "Needs UoT"))
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let label = if !node.enabled {
                             format!("{name} ({})", self.tr("已禁用", "Disabled"))
                         } else if mesh_disallowed {
@@ -682,6 +701,8 @@ impl AppView {
                             )
                         } else if !node.usable_with(core) {
                             format!("{name} ({})", self.tr("当前内核不支持", "Unsupported"))
+                        } else if let Some(note) = udp_note {
+                            format!("{name} ({note})")
                         } else if node.is_mesh_gateway() {
                             format!("{name} ({})", self.tr("组网网关", "Mesh gateway"))
                         } else {

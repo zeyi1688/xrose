@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 use crate::error::{Error, Result};
-use crate::model::{CoreKind, Node};
+use crate::model::{CoreKind, Node, UdpRelayCapability};
 use crate::settings::HttpLatencyMode;
 
 const LATENCY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -65,11 +65,27 @@ impl ProbeRoute {
         }
     }
 
-    pub(crate) fn udp_enabled(&self) -> bool {
+    pub(crate) fn udp_relay_capability(&self) -> UdpRelayCapability {
         match self {
-            Self::Direct => true,
-            Self::Hops(hops) => hops.last().is_some_and(Node::can_relay_udp),
+            Self::Direct => UdpRelayCapability::Enabled,
+            Self::Hops(hops) => {
+                for (idx, hop) in hops.iter().enumerate().rev() {
+                    let capability = hop.udp_relay_capability();
+                    if capability != UdpRelayCapability::Enabled {
+                        return capability;
+                    }
+                    if idx == 0 || !hop.requires_upstream_udp_for_udp_relay() {
+                        return UdpRelayCapability::Enabled;
+                    }
+                }
+                UdpRelayCapability::Disabled
+            }
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn udp_enabled(&self) -> bool {
+        self.udp_relay_capability() == UdpRelayCapability::Enabled
     }
 
     pub(crate) fn hop_count(&self) -> usize {
@@ -1259,7 +1275,26 @@ mod tests {
                 .unwrap()
                 .contains("第 2 跳到第 3 跳")
         );
-        assert!(!ProbeRoute::Hops(vec![vision, http]).udp_enabled());
+        let vision_http = ProbeRoute::Hops(vec![vision.clone(), http.clone()]);
+        assert!(!vision_http.udp_enabled());
+        assert_eq!(
+            vision_http.udp_relay_capability(),
+            UdpRelayCapability::ProtocolUnsupported
+        );
+
+        let socks_native = Node::new("SOCKS", Protocol::Socks, "127.0.0.1", 1080);
+        let mut socks_uot = socks_native.clone();
+        socks_uot.udp_over_tcp = true;
+        let http_socks_native = ProbeRoute::Hops(vec![http.clone(), socks_native]);
+        assert_eq!(
+            http_socks_native.udp_relay_capability(),
+            UdpRelayCapability::ProtocolUnsupported
+        );
+        let http_socks_uot = ProbeRoute::Hops(vec![http, socks_uot]);
+        assert_eq!(
+            http_socks_uot.udp_relay_capability(),
+            UdpRelayCapability::Enabled
+        );
     }
 
     #[test]

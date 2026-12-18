@@ -277,7 +277,7 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
     let mut node = Node::new(name.clone(), protocol, server, port);
     node.source = crate::model::NodeSource::Subscription;
     if let Some(udp) = yaml_bool(value, "udp") {
-        node.udp = udp;
+        node.udp = udp && protocol.supports_udp_relay();
     }
 
     let stls_plugin_opts = plugin_is_stls.then(|| value.get("plugin-opts")).flatten();

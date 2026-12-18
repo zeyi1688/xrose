@@ -1720,6 +1720,16 @@ impl AppView {
             .node_usable_with(node, self.snapshot.settings.core);
         let chain_subtitle =
             chain_row_subtitle(node, &self.snapshot.model, hide_ips, &suffixes, lang);
+        let chain_issue = (node.is_chain() && !usable)
+            .then(|| self.snapshot.model.chain_transport_issue(&node.chain_hops))
+            .flatten()
+            .map(|issue| {
+                if lang == Language::Zh {
+                    issue.message_zh()
+                } else {
+                    issue.message_en()
+                }
+            });
         let (source_summary, group_summary) = self.node_source_and_groups(node, None);
         let expanded = self.expanded_node.as_deref() == Some(ctx.row_key.as_str());
         let expand_sample = self
@@ -1735,6 +1745,7 @@ impl AppView {
                 expand_sample,
                 virtual_exit: None,
                 chain_subtitle,
+                chain_issue,
                 fastest: ctx.fastest,
                 latency: self
                     .snapshot
@@ -2081,6 +2092,7 @@ struct RowProps<'a> {
     expand_sample: super::expand_motion::ExpandSample,
     virtual_exit: Option<VirtualExit>,
     chain_subtitle: Option<String>,
+    chain_issue: Option<String>,
     fastest: bool,
     latency: Option<&'a LatencyEntry>,
     location: Option<&'a xrose_core::runtime::location::NodeLocation>,
@@ -2199,6 +2211,7 @@ fn render_virtual_node_row(
             expand_sample,
             virtual_exit: Some(exit),
             chain_subtitle: None,
+            chain_issue: None,
             fastest: false,
             latency: view
                 .snapshot
@@ -2786,6 +2799,7 @@ fn render_node_row(
         expand_sample,
         virtual_exit,
         chain_subtitle,
+        chain_issue,
         fastest: is_fastest,
         latency,
         location,
@@ -2865,18 +2879,24 @@ fn render_node_row(
     } else {
         auto_mode && !mesh_gateway && virtual_exit.is_none()
     };
-    let row_tip = row_tooltip(
-        node,
-        virtual_exit.as_ref(),
-        selected,
-        usable,
-        auto_mode,
-        group_context,
-        group_id.is_some(),
-        offline_exit,
-        batch_mode,
-        lang,
-    );
+    let row_tip = (!batch_mode && node.enabled && !usable)
+        .then_some(chain_issue)
+        .flatten()
+        .map(SharedString::from)
+        .unwrap_or_else(|| {
+            row_tooltip(
+                node,
+                virtual_exit.as_ref(),
+                selected,
+                usable,
+                auto_mode,
+                group_context,
+                group_id.is_some(),
+                offline_exit,
+                batch_mode,
+                lang,
+            )
+        });
     let detail_panel = expand_sample.mounted.then(|| {
         let panel = health_detail::render_node_detail_panel(
             health_detail::DetailPanelProps {

@@ -375,17 +375,34 @@ fn build_info_items(props: &DetailPanelProps<'_>) -> Vec<InfoItem> {
         label: tr(lang, "UDP / 出站组", "UDP / Outbound groups"),
         value: format!(
             "{} · {}",
-            if props.node.udp {
-                tr(lang, "UDP 开启", "UDP on")
-            } else {
-                tr(lang, "UDP 关闭", "UDP off")
-            },
+            format_udp_status(props.node, lang),
             props.group_summary
         )
         .into(),
         mono: false,
     });
     items
+}
+
+fn format_udp_status(node: &Node, lang: Language) -> SharedString {
+    use xrose_core::model::UdpRelayCapability;
+    match node.udp_relay_capability() {
+        UdpRelayCapability::Enabled => tr(lang, "UDP 开启", "UDP on"),
+        UdpRelayCapability::Disabled => tr(lang, "UDP 关闭", "UDP off"),
+        UdpRelayCapability::ProtocolUnsupported => {
+            tr(lang, "仅 TCP（不支持 UDP）", "TCP only (no UDP)")
+        }
+        UdpRelayCapability::RequiresUdpOverTcp => tr(
+            lang,
+            "UDP 未生效（需开启 UoT）",
+            "UDP inactive (enable UoT)",
+        ),
+        UdpRelayCapability::RequiresInnerProtocol => tr(
+            lang,
+            "仅 TCP（需内层协议）",
+            "TCP only (needs inner protocol)",
+        ),
+    }
 }
 
 pub(super) fn render_node_detail_panel(
@@ -1180,5 +1197,28 @@ mod tests {
             format_location_and_egress(Some(&loc), Some("JP"), true, Language::Zh),
             "隐私模式已隐藏"
         );
+    }
+
+    #[test]
+    fn udp_status_reflects_protocol_capability_instead_of_raw_flag() {
+        let mut ssh = Node::new("SSH", Protocol::Ssh, "203.0.113.10", 22);
+        ssh.udp = true;
+        assert_eq!(
+            super::format_udp_status(&ssh, Language::Zh),
+            "仅 TCP（不支持 UDP）"
+        );
+
+        let mut socks = Node::new("SOCKS", Protocol::Socks, "127.0.0.1", 1080);
+        assert_eq!(super::format_udp_status(&socks, Language::Zh), "UDP 开启");
+        socks.udp = false;
+        assert_eq!(super::format_udp_status(&socks, Language::Zh), "UDP 关闭");
+
+        let mut naive = Node::new("Naive", Protocol::Naive, "203.0.113.11", 443);
+        assert_eq!(
+            super::format_udp_status(&naive, Language::Zh),
+            "UDP 未生效（需开启 UoT）"
+        );
+        naive.udp_over_tcp = true;
+        assert_eq!(super::format_udp_status(&naive, Language::Zh), "UDP 开启");
     }
 }

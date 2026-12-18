@@ -1777,16 +1777,43 @@ fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
                 "server_port": node.port,
                 "version": "5"
             });
-            if let Some(user) = &node.credentials.username {
+            if let Some(user) = node
+                .credentials
+                .username
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
                 value["username"] = json!(user);
             }
-            if let Some(pass) = &node.credentials.password {
+            if let Some(pass) = node
+                .credentials
+                .password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
                 value["password"] = json!(pass);
             }
-            if node.udp_over_tcp {
+            if !node.udp {
+                value["network"] = json!("tcp");
+            } else if node.udp_over_tcp {
                 value["udp_over_tcp"] = json!({"enabled": true, "version": 2});
             }
-            value
+            if node.tls.enabled {
+                warnings.push(format!(
+                    "节点“{}”开启了 TLS，SOCKS5 出站不支持 TLS，已忽略",
+                    node.name
+                ));
+            }
+            if !matches!(node.transport, Transport::Tcp) {
+                warnings.push(format!(
+                    "节点“{}”配置了 {} 传输，SOCKS5 出站不支持该传输，已忽略",
+                    node.name,
+                    node.transport.kind_name()
+                ));
+            }
+            let _ = multiplex_json_for(node.protocol, node, warnings);
+            apply_dialer_fields(&mut value, node, warnings);
+            return Ok(value);
         }
         Protocol::Http => {
             let mut value = json!({
@@ -1795,13 +1822,35 @@ fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
                 "server": node.server,
                 "server_port": node.port
             });
-            if let Some(user) = &node.credentials.username {
+            if let Some(user) = node
+                .credentials
+                .username
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
                 value["username"] = json!(user);
             }
-            if let Some(pass) = &node.credentials.password {
+            if let Some(pass) = node
+                .credentials
+                .password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
                 value["password"] = json!(pass);
             }
-            value
+            if let Some(tls) = tls_json(node, warnings) {
+                value["tls"] = tls;
+            }
+            if !matches!(node.transport, Transport::Tcp) {
+                warnings.push(format!(
+                    "节点“{}”配置了 {} 传输，HTTP 出站不支持该传输，已忽略",
+                    node.name,
+                    node.transport.kind_name()
+                ));
+            }
+            let _ = multiplex_json_for(node.protocol, node, warnings);
+            apply_dialer_fields(&mut value, node, warnings);
+            return Ok(value);
         }
         Protocol::Openvpn | Protocol::Openconnect => return vpn::compile(node),
         Protocol::Wireguard => {
@@ -4555,5 +4604,100 @@ mod tests {
         assert_eq!(https_ob["server_port"], 8443);
         assert_eq!(https_ob["tls"]["enabled"], true);
         assert_eq!(https_ob["tls"]["server_name"], "2001:db8::9");
+    }
+
+    #[test]
+    fn compiles_socks_and_http_without_unsupported_fields_and_supports_socks_hy2_chain() {
+        let (mut model, settings, ctx) = sample();
+        let mut socks_tcp = Node::new("SOCKS-TCP", Protocol::Socks, "127.0.0.1", 1080);
+        socks_tcp.id = "node-socks-tcp".into();
+        socks_tcp.udp = false;
+        socks_tcp.udp_over_tcp = true;
+        socks_tcp.credentials.username = Some(String::new());
+        socks_tcp.credentials.password = Some(String::new());
+        socks_tcp.tls.enabled = true;
+        socks_tcp.transport = Transport::WebSocket {
+            path: "/ws".into(),
+            host: None,
+            headers: Default::default(),
+            max_early_data: None,
+            early_data_header_name: None,
+        };
+
+        let mut socks_udp = Node::new("SOCKS-UDP", Protocol::Socks, "127.0.0.1", 1081);
+        socks_udp.id = "node-socks-udp".into();
+        socks_udp.udp = true;
+
+        let mut http = Node::new("HTTP-TLS", Protocol::Http, "proxy.example", 8443);
+        http.id = "node-http".into();
+        http.tls.enabled = true;
+        http.tls.server_name = Some("proxy.example".into());
+        http.transport = Transport::WebSocket {
+            path: "/ws".into(),
+            host: None,
+            headers: Default::default(),
+            max_early_data: None,
+            early_data_header_name: None,
+        };
+
+        let mut hy2 = Node::new("JP-Hy2", Protocol::Hysteria2, "203.0.113.50", 443);
+        hy2.id = "node-hy2".into();
+        hy2.credentials.password = Some("fixture-pass".into());
+        hy2.tls.enabled = true;
+        hy2.tls.server_name = Some("hy2.example".into());
+
+        let mut chain = Node::new_chain(
+            "SOCKS->Hy2",
+            vec![
+                ChainHop::Node(socks_udp.id.clone()),
+                ChainHop::Node(hy2.id.clone()),
+            ],
+        );
+        chain.id = "chain-socks-hy2".into();
+
+        let tcp_tag = socks_tcp.outbound_tag();
+        let udp_tag = socks_udp.outbound_tag();
+        let http_tag = http.outbound_tag();
+        let chain_tag = chain.outbound_tag();
+        model.add_nodes([socks_tcp, socks_udp, http, hy2, chain]);
+        let compiled = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let outbounds = compiled.json["outbounds"].as_array().unwrap();
+
+        let tcp_out = outbounds.iter().find(|o| o["tag"] == tcp_tag).unwrap();
+        assert_eq!(tcp_out["type"], "socks");
+        assert_eq!(tcp_out["network"], "tcp");
+        assert!(tcp_out.get("udp_over_tcp").is_none());
+        assert!(tcp_out.get("username").is_none());
+        assert!(tcp_out.get("password").is_none());
+        assert!(tcp_out.get("tls").is_none());
+        assert!(tcp_out.get("transport").is_none());
+        assert!(
+            compiled
+                .warnings
+                .iter()
+                .any(|w| w.contains("SOCKS5 出站不支持 TLS"))
+        );
+        assert!(
+            compiled
+                .warnings
+                .iter()
+                .any(|w| w.contains("SOCKS5 出站不支持该传输"))
+        );
+
+        let http_out = outbounds.iter().find(|o| o["tag"] == http_tag).unwrap();
+        assert_eq!(http_out["type"], "http");
+        assert_eq!(http_out["tls"]["enabled"], true);
+        assert!(http_out.get("transport").is_none());
+        assert!(
+            compiled
+                .warnings
+                .iter()
+                .any(|w| w.contains("HTTP 出站不支持该传输"))
+        );
+
+        // SOCKS(UDP on) -> Hysteria2 compiles cleanly with detour pointing to the SOCKS hop.
+        let chain_exit = outbounds.iter().find(|o| o["tag"] == chain_tag).unwrap();
+        assert_eq!(chain_exit["type"], "hysteria2");
+        assert_eq!(chain_exit["detour"], udp_tag);
     }
 }

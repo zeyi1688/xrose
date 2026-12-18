@@ -181,6 +181,11 @@ impl Protocol {
         matches!(self, Self::Openvpn | Self::Openconnect)
     }
 
+    /// Whether this protocol can forward UDP datagrams at all.
+    pub fn supports_udp_relay(&self) -> bool {
+        !matches!(self, Self::Http | Self::Ssh | Self::Chain)
+    }
+
     pub fn default_port(&self) -> u16 {
         match self {
             Protocol::Http => 80,
@@ -216,6 +221,21 @@ impl Network {
             Network::TcpUdp => "tcp,udp",
         }
     }
+}
+
+/// Effective UDP forwarding capability of a concrete outbound node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpRelayCapability {
+    /// Node can forward UDP datagrams.
+    Enabled,
+    /// Protocol supports UDP, but UDP forwarding is disabled on this node.
+    Disabled,
+    /// Protocol only supports TCP (for example HTTP or SSH).
+    ProtocolUnsupported,
+    /// NaiveProxy requires UDP over TCP (`udp_over_tcp`) to relay UDP.
+    RequiresUdpOverTcp,
+    /// Bare ShadowTLS without an inner protocol cannot relay UDP.
+    RequiresInnerProtocol,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -840,7 +860,7 @@ impl Node {
             multiplex: MultiplexOptions::default(),
             fragment: FragmentOptions::default(),
             enabled: true,
-            udp: true,
+            udp: protocol.supports_udp_relay(),
             udp_over_tcp: false,
             subscription_id: None,
             source: NodeSource::Manual,
@@ -921,21 +941,55 @@ impl Node {
         matches!(self.transport_label(), "quic" | "udp" | "kcp")
     }
 
-    /// Whether this concrete outbound can forward a UDP datagram to its destination.
-    pub(crate) fn can_relay_udp(&self) -> bool {
+    /// Effective UDP forwarding capability of this concrete outbound node.
+    pub fn udp_relay_capability(&self) -> UdpRelayCapability {
         match self.protocol {
-            Protocol::Http | Protocol::Ssh => false,
-            Protocol::Naive => self.udp && self.udp_over_tcp,
-            Protocol::Shadowtls => {
-                self.udp
-                    && self
-                        .credentials
-                        .shadowtls
-                        .as_ref()
-                        .is_some_and(|s| s.inner_protocol.is_some())
+            Protocol::Http | Protocol::Ssh => UdpRelayCapability::ProtocolUnsupported,
+            Protocol::Naive => {
+                if !self.udp {
+                    UdpRelayCapability::Disabled
+                } else if !self.udp_over_tcp {
+                    UdpRelayCapability::RequiresUdpOverTcp
+                } else {
+                    UdpRelayCapability::Enabled
+                }
             }
-            _ => self.udp,
+            Protocol::Shadowtls => {
+                if self
+                    .credentials
+                    .shadowtls
+                    .as_ref()
+                    .is_none_or(|s| s.inner_protocol.is_none())
+                {
+                    UdpRelayCapability::RequiresInnerProtocol
+                } else if !self.udp {
+                    UdpRelayCapability::Disabled
+                } else {
+                    UdpRelayCapability::Enabled
+                }
+            }
+            _ => {
+                if self.udp {
+                    UdpRelayCapability::Enabled
+                } else {
+                    UdpRelayCapability::Disabled
+                }
+            }
         }
+    }
+
+    /// Whether this concrete outbound can forward a UDP datagram to its destination.
+    pub fn can_relay_udp(&self) -> bool {
+        self.udp_relay_capability() == UdpRelayCapability::Enabled
+    }
+
+    /// Whether relaying UDP through this hop requires UDP from its preceding hop.
+    ///
+    /// Protocols with UDP/QUIC transports always require upstream UDP, and native
+    /// SOCKS5 UDP ASSOCIATE (without UoT) sends UDP datagrams to the SOCKS server's
+    /// UDP relay port rather than encapsulating them inside TCP.
+    pub fn requires_upstream_udp_for_udp_relay(&self) -> bool {
+        self.uses_udp_transport() || (self.protocol == Protocol::Socks && !self.udp_over_tcp)
     }
 
     pub fn fingerprint(&self) -> String {
@@ -1577,7 +1631,7 @@ impl From<&Node> for NodeDraft {
             masque_disable_version_fallback: masque.disable_version_fallback,
             masque_mtu: masque.mtu.to_string(),
             masque_headers: format_header_lines(&masque.headers),
-            udp: node.udp,
+            udp: node.udp && node.protocol.supports_udp_relay(),
             udp_over_tcp: node.udp_over_tcp,
             tags: node.tags.join(", "),
             kcp_header_type,
@@ -1771,7 +1825,7 @@ impl NodeDraft {
             self.port,
         );
         node.source = NodeSource::Manual;
-        node.udp = self.udp;
+        node.udp = self.udp && protocol.supports_udp_relay();
         node.udp_over_tcp = self.udp_over_tcp
             && matches!(
                 protocol,
@@ -2195,11 +2249,14 @@ impl NodeDraft {
                 | Protocol::Ssh
                 | Protocol::Snell
                 | Protocol::Masque
+                | Protocol::Socks
+                | Protocol::Http
         ) && !matches!(transport, Transport::Tcp)
         {
-            return Err(crate::error::Error::other(
-                "Hysteria / Hysteria2 / TUIC / AnyTLS / WireGuard / VPN / ShadowTLS / Naive / SSH / Snell / MASQUE 使用自有传输层，不能叠加 WebSocket / gRPC 等传输",
-            ));
+            return Err(crate::error::Error::other(format!(
+                "{} 使用自有传输层，不能叠加 WebSocket / gRPC 等传输",
+                protocol.display_name()
+            )));
         }
         node.transport = transport;
 
@@ -3170,6 +3227,95 @@ mod tests {
                 .apply_to(&node, CoreKind::SingBox)
                 .unwrap(),
             node
+        );
+    }
+
+    #[test]
+    fn udp_relay_capability_and_draft_normalization() {
+        assert!(!Protocol::Ssh.supports_udp_relay());
+        assert!(!Protocol::Http.supports_udp_relay());
+        assert!(Protocol::Socks.supports_udp_relay());
+        assert!(Protocol::Hysteria2.supports_udp_relay());
+
+        let mut ssh = Node::new("SSH", Protocol::Ssh, "203.0.113.10", 22);
+        assert!(!ssh.udp);
+        assert_eq!(
+            ssh.udp_relay_capability(),
+            UdpRelayCapability::ProtocolUnsupported
+        );
+        // Legacy persisted config with udp=true still reports ProtocolUnsupported and normalizes on draft load.
+        ssh.udp = true;
+        assert_eq!(
+            ssh.udp_relay_capability(),
+            UdpRelayCapability::ProtocolUnsupported
+        );
+        assert!(!NodeDraft::from(&ssh).udp);
+
+        let mut socks = Node::new("SOCKS", Protocol::Socks, "127.0.0.1", 1080);
+        assert!(socks.udp);
+        assert_eq!(socks.udp_relay_capability(), UdpRelayCapability::Enabled);
+        assert!(socks.requires_upstream_udp_for_udp_relay());
+        socks.udp_over_tcp = true;
+        assert!(!socks.requires_upstream_udp_for_udp_relay());
+        socks.udp = false;
+        assert_eq!(socks.udp_relay_capability(), UdpRelayCapability::Disabled);
+
+        let mut naive = Node::new("Naive", Protocol::Naive, "203.0.113.11", 443);
+        assert_eq!(
+            naive.udp_relay_capability(),
+            UdpRelayCapability::RequiresUdpOverTcp
+        );
+        naive.udp_over_tcp = true;
+        assert_eq!(naive.udp_relay_capability(), UdpRelayCapability::Enabled);
+        naive.udp = false;
+        assert_eq!(naive.udp_relay_capability(), UdpRelayCapability::Disabled);
+
+        let bare_st = Node::new("ShadowTLS", Protocol::Shadowtls, "203.0.113.12", 443);
+        assert_eq!(
+            bare_st.udp_relay_capability(),
+            UdpRelayCapability::RequiresInnerProtocol
+        );
+
+        let ssh_draft = NodeDraft {
+            protocol: Protocol::Ssh,
+            server: "203.0.113.10".into(),
+            port: 22,
+            username: "deploy".into(),
+            password: "fixture-password".into(),
+            udp: true,
+            ..Default::default()
+        };
+        let ssh_node = ssh_draft.into_node(CoreKind::SingBox).unwrap();
+        assert!(!ssh_node.udp);
+
+        let socks_ws = NodeDraft {
+            protocol: Protocol::Socks,
+            server: "127.0.0.1".into(),
+            port: 1080,
+            transport: TransportKind::WebSocket,
+            ..Default::default()
+        };
+        assert!(
+            socks_ws
+                .into_node(CoreKind::SingBox)
+                .unwrap_err()
+                .to_string()
+                .contains("自有传输层")
+        );
+
+        let http_ws = NodeDraft {
+            protocol: Protocol::Http,
+            server: "127.0.0.1".into(),
+            port: 8080,
+            transport: TransportKind::WebSocket,
+            ..Default::default()
+        };
+        assert!(
+            http_ws
+                .into_node(CoreKind::SingBox)
+                .unwrap_err()
+                .to_string()
+                .contains("自有传输层")
         );
     }
 }

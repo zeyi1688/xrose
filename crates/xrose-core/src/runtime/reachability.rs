@@ -10,7 +10,7 @@ use reqwest::header::LOCATION;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::{Error, Result};
-use crate::model::{CoreKind, Node};
+use crate::model::{CoreKind, Node, UdpRelayCapability};
 use crate::runtime::health::{ReachabilityCheckStatus, ReachabilityReport, ServiceCheckResult};
 use crate::runtime::probe::Probe;
 use crate::settings::HttpLatencyMode;
@@ -43,6 +43,16 @@ struct HttpObservation {
     rtt_ms: u32,
 }
 
+fn udp_unavailable_detail(capability: UdpRelayCapability) -> &'static str {
+    match capability {
+        UdpRelayCapability::Enabled => "",
+        UdpRelayCapability::Disabled => "节点未启用 UDP",
+        UdpRelayCapability::ProtocolUnsupported => "当前协议不支持 UDP",
+        UdpRelayCapability::RequiresUdpOverTcp => "NaiveProxy 需开启 UoT 才支持 UDP",
+        UdpRelayCapability::RequiresInnerProtocol => "未配置内层协议，不支持 UDP",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn probe_reachability<F>(
     binary: &Path,
@@ -58,12 +68,21 @@ pub async fn probe_reachability<F>(
 where
     F: FnOnce(&str) -> Option<ReachabilityReport>,
 {
+    let route = crate::runtime::probe::ProbeRoute::from_node(node);
+    let udp_capability = if udp_enabled {
+        route.udp_relay_capability()
+    } else {
+        match node.map(Node::udp_relay_capability) {
+            Some(UdpRelayCapability::Enabled) | None => UdpRelayCapability::Disabled,
+            Some(other) => other,
+        }
+    };
     probe_reachability_route(
         binary,
         core,
-        &crate::runtime::probe::ProbeRoute::from_node(node),
+        &route,
         bypass_tun,
-        udp_enabled,
+        udp_capability,
         force_refresh,
         latency_url,
         latency_mode,
@@ -78,7 +97,7 @@ pub(crate) async fn probe_reachability_route<F>(
     core: CoreKind,
     route: &crate::runtime::probe::ProbeRoute,
     bypass_tun: bool,
-    udp_enabled: bool,
+    udp_capability: UdpRelayCapability,
     force_refresh: bool,
     latency_url: Option<&str>,
     latency_mode: HttpLatencyMode,
@@ -97,7 +116,7 @@ where
     let mut outcome = run_reachability_suite(
         &probe.client,
         probe.port,
-        udp_enabled,
+        udp_capability,
         force_refresh,
         latency_url,
         latency_mode,
@@ -119,7 +138,7 @@ where
 async fn run_reachability_suite<F>(
     client: &reqwest::Client,
     socks_port: u16,
-    udp_enabled: bool,
+    udp_capability: UdpRelayCapability,
     force_refresh: bool,
     latency_url: Option<&str>,
     latency_mode: HttpLatencyMode,
@@ -148,10 +167,11 @@ where
     };
 
     let udp_fut = async {
-        if udp_enabled {
+        if udp_capability == UdpRelayCapability::Enabled {
             socks5_stun_probe(socks_port, "stun.cloudflare.com", 3478, udp_timeout).await
         } else {
-            ServiceCheckResult::new(ReachabilityCheckStatus::Blocked).with_detail("节点未启用 UDP")
+            ServiceCheckResult::new(ReachabilityCheckStatus::Blocked)
+                .with_detail(udp_unavailable_detail(udp_capability))
         }
     };
     let trace_fut = fetch_egress_trace(
@@ -932,11 +952,29 @@ mod tests {
             .proxy(reqwest::Proxy::all(format!("http://{}", silent.local_addr().unwrap())).unwrap())
             .build()
             .unwrap();
-        for udp_enabled in [true, false] {
+        for (capability, expected_pass, expected_detail) in [
+            (UdpRelayCapability::Enabled, true, None),
+            (UdpRelayCapability::Disabled, false, Some("节点未启用 UDP")),
+            (
+                UdpRelayCapability::ProtocolUnsupported,
+                false,
+                Some("当前协议不支持 UDP"),
+            ),
+            (
+                UdpRelayCapability::RequiresUdpOverTcp,
+                false,
+                Some("NaiveProxy 需开启 UoT 才支持 UDP"),
+            ),
+            (
+                UdpRelayCapability::RequiresInnerProtocol,
+                false,
+                Some("未配置内层协议，不支持 UDP"),
+            ),
+        ] {
             let outcome = run_reachability_suite(
                 &http,
                 socks_port,
-                udp_enabled,
+                capability,
                 true,
                 None,
                 HttpLatencyMode::Unified,
@@ -948,9 +986,12 @@ mod tests {
             .unwrap();
             assert_eq!(
                 outcome.report.udp_stun.status == ReachabilityCheckStatus::Pass,
-                udp_enabled
+                expected_pass
             );
-            assert_eq!(outcome.reached_target, udp_enabled);
+            if let Some(detail) = expected_detail {
+                assert_eq!(outcome.report.udp_stun.detail.as_deref(), Some(detail));
+            }
+            assert_eq!(outcome.reached_target, expected_pass);
             assert_eq!(outcome.bytes_used, 0);
             assert!(outcome.trace_rtt_ms.is_none());
         }
