@@ -82,6 +82,12 @@ impl AppView {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(draft.name.clone()));
         let placeholder = self.tr("搜索成员节点…", "Search member nodes…");
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        cx.subscribe(&search, |_, _, event, cx| {
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let editor = cx.new(|_| GroupEditor {
             original,
             draft,
@@ -196,7 +202,7 @@ impl AppView {
                     .child(
                         div()
                             .w(px(FORM_FIELD_WIDTH))
-                            .child(Input::new(&state.search)),
+                            .child(Input::new(&state.search).cleanable(true)),
                     ),
             );
         let members: BTreeSet<_> = draft.members.iter().cloned().collect();

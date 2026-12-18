@@ -17,6 +17,7 @@ use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use xrose_core::model::{AppModel, CoreKind, Node, OutboundGroup, WorkMode};
+use xrose_core::runtime::{VpnChallengeKind, VpnEndpointRuntime, VpnEndpointState};
 use xrose_core::service::{HttpTestTarget, ToastLevel, UiSnapshot};
 use xrose_core::settings::Language;
 use xrose_core::storage::LatencyEntry;
@@ -426,6 +427,240 @@ impl AppView {
         let chart_sample =
             self.expand_motion
                 .sample("nodes-traffic-chart", !self.hide_traffic_chart, window, cx);
+        let pending_vpn_challenges: Vec<(&VpnEndpointRuntime, String)> = self
+            .snapshot
+            .runtime
+            .vpn_endpoints
+            .values()
+            .filter(|rt| rt.challenge.is_some())
+            .map(|rt| {
+                let name = model
+                    .node(&rt.node_id)
+                    .map(|n| {
+                        display_node_name(n, hide_ips, &self.snapshot.mesh.magic_dns_suffixes())
+                    })
+                    .unwrap_or_else(|| rt.node_id.clone());
+                (rt, name)
+            })
+            .collect();
+        if !pending_vpn_challenges.is_empty() {
+            let mut alert = card(&p).border_1().border_color(p.warning);
+            for (idx, (rt, node_name)) in pending_vpn_challenges.into_iter().enumerate() {
+                let Some(challenge) = rt.challenge.as_ref() else {
+                    continue;
+                };
+                if idx > 0 {
+                    alert = alert.child(divider(&p));
+                }
+                let node_id = rt.node_id.clone();
+                let chal = challenge.clone();
+                let chal_id = challenge.id.clone();
+                let auth_busy = this_busy(&self.snapshot.busy, &format!("vpn-auth:{node_id}"));
+                let remaining = challenge
+                    .deadline
+                    .map(|dl| (dl - xrose_core::util::now_unix()).max(0));
+                let kind_badge = match challenge.kind {
+                    VpnChallengeKind::OpenUrl => self.tr("SSO 登录", "SSO sign-in"),
+                    VpnChallengeKind::Credentials => self.tr("凭据认证", "Credentials"),
+                    VpnChallengeKind::Secret => self.tr("动态验证码", "Verification code"),
+                    VpnChallengeKind::Message => self.tr("认证提示", "Notice"),
+                };
+                let subtitle = if !challenge.previous_error.is_empty() {
+                    challenge.previous_error.clone()
+                } else if !challenge.message.is_empty() {
+                    challenge.message.clone()
+                } else if challenge.kind == VpnChallengeKind::OpenUrl {
+                    self.tr(
+                        "请在浏览器完成 SSO 登录，认证通过后 VPN 隧道将自动连接。",
+                        "Complete SSO sign-in in your browser; the VPN tunnel connects automatically once approved.",
+                    )
+                    .to_string()
+                } else {
+                    self.tr(
+                        "VPN 服务器请求交互式认证以建立连接。",
+                        "The VPN server requires interactive authentication to connect.",
+                    )
+                    .to_string()
+                };
+                alert = alert.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size(px(16.))
+                                        .text_color(p.warn_text),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.fg)
+                                                        .child(format!(
+                                                            "{} · {node_name}",
+                                                            self.tr(
+                                                                "OpenVPN 待认证",
+                                                                "OpenVPN auth required"
+                                                            )
+                                                        )),
+                                                )
+                                                .child(pill(
+                                                    kind_badge,
+                                                    p.warn_text,
+                                                    p.warning.opacity(SEMANTIC_ALPHA),
+                                                ))
+                                                .when_some(remaining, |row, secs| {
+                                                    let label = if lang == Language::Zh {
+                                                        format!("剩余 {secs} 秒")
+                                                    } else {
+                                                        format!("{secs}s left")
+                                                    };
+                                                    row.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted_fg)
+                                                            .child(label),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div().text_xs().text_color(p.muted_fg).child(subtitle),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .when(challenge.kind == VpnChallengeKind::OpenUrl, |row| {
+                                    let url_open = chal.url.clone();
+                                    let url_copy = chal.url.clone();
+                                    row.child(
+                                        Button::new(SharedString::from(format!(
+                                            "banner-vpn-sso-open-{node_id}"
+                                        )))
+                                        .compact()
+                                        .h(px(crate::ui::theme::CONTROL_HEIGHT))
+                                        .primary()
+                                        .icon(IconName::ExternalLink)
+                                        .label(self.tr("在浏览器登录", "Sign in with browser"))
+                                        .disabled(auth_busy)
+                                        .on_click(
+                                            cx.listener(move |this, _, _, _| {
+                                                this.service.open_vpn_challenge_url(&url_open);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "banner-vpn-sso-copy-{node_id}"
+                                        )))
+                                        .compact()
+                                        .h(px(crate::ui::theme::CONTROL_HEIGHT))
+                                        .icon(IconName::Copy)
+                                        .label(self.tr("复制链接", "Copy link"))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    url_copy.clone(),
+                                                ));
+                                                this.service.toast(
+                                                    ToastLevel::Success,
+                                                    this.tr(
+                                                        "已复制 SSO 登录链接",
+                                                        "Copied SSO login link",
+                                                    )
+                                                    .to_string(),
+                                                );
+                                                this.sync(cx);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(
+                                    matches!(
+                                        challenge.kind,
+                                        VpnChallengeKind::Credentials | VpnChallengeKind::Secret
+                                    ),
+                                    |row| {
+                                        let nid = node_id.clone();
+                                        let nname = node_name.clone();
+                                        let chal_for_modal = chal.clone();
+                                        let label = if challenge.kind == VpnChallengeKind::Secret {
+                                            self.tr("输入验证码", "Enter code")
+                                        } else {
+                                            self.tr("输入凭据", "Enter credentials")
+                                        };
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "banner-vpn-auth-input-{node_id}"
+                                            )))
+                                            .compact()
+                                            .h(px(crate::ui::theme::CONTROL_HEIGHT))
+                                            .primary()
+                                            .label(label)
+                                            .disabled(auth_busy)
+                                            .loading(auth_busy)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_vpn_auth_dialog(
+                                                    nid.clone(),
+                                                    nname.clone(),
+                                                    &chal_for_modal,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "banner-vpn-auth-cancel-{node_id}"
+                                    )))
+                                    .compact()
+                                    .h(px(crate::ui::theme::CONTROL_HEIGHT))
+                                    .ghost()
+                                    .label(self.tr("取消", "Cancel"))
+                                    .disabled(auth_busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.service.cancel_openvpn_challenge(
+                                            node_id.clone(),
+                                            chal_id.clone(),
+                                        );
+                                        this.sync(cx);
+                                    })),
+                                ),
+                        ),
+                );
+            }
+            body = body.child(alert);
+        }
         // Node list card (now the primary focal point of the page).
         body = body.child(
             card(&p)
@@ -582,7 +817,7 @@ impl AppView {
                                 div()
                                     .flex_1()
                                     .min_w(px(super::theme::FORM_FIELD_WIDTH))
-                                    .child(Input::new(&self.node_search)),
+                                    .child(Input::new(&self.node_search).cleanable(true)),
                             )
                             .child(
                                 toolbar_icon_button(
@@ -1756,6 +1991,8 @@ impl AppView {
                 download: self.snapshot.downloads.get(&node.id),
                 downloading: this_busy(&self.snapshot.busy, &format!("download:{}", node.id)),
                 health: self.snapshot.node_health.get(&node.id),
+                vpn_runtime: self.snapshot.runtime.vpn_endpoints.get(&node.id),
+                vpn_auth_busy: this_busy(&self.snapshot.busy, &format!("vpn-auth:{}", node.id)),
                 checking_reachability: this_busy(
                     &self.snapshot.busy,
                     &format!("reachability:{}", node.id),
@@ -2099,6 +2336,8 @@ struct RowProps<'a> {
     download: Option<&'a xrose_core::runtime::probe::DownloadResult>,
     downloading: bool,
     health: Option<&'a xrose_core::runtime::health::NodeHealthView>,
+    vpn_runtime: Option<&'a VpnEndpointRuntime>,
+    vpn_auth_busy: bool,
     checking_reachability: bool,
     hide_ips: bool,
     magic_dns_suffixes: &'a [&'a str],
@@ -2222,6 +2461,8 @@ fn render_virtual_node_row(
             download: view.snapshot.downloads.get(&key),
             downloading: this_busy(&view.snapshot.busy, &format!("download:{key}")),
             health: view.snapshot.node_health.get(&key),
+            vpn_runtime: None,
+            vpn_auth_busy: false,
             checking_reachability: this_busy(&view.snapshot.busy, &format!("reachability:{key}")),
             hide_ips: view.hide_ips,
             magic_dns_suffixes: &magic_dns_suffixes,
@@ -2806,6 +3047,8 @@ fn render_node_row(
         download,
         downloading,
         health,
+        vpn_runtime,
+        vpn_auth_busy,
         checking_reachability,
         hide_ips,
         magic_dns_suffixes,
@@ -2907,6 +3150,8 @@ fn render_node_row(
                 chain_subtitle: chain_subtitle.as_deref(),
                 location,
                 health,
+                vpn_runtime,
+                vpn_auth_busy,
                 selected,
                 hide_ips,
                 offline_exit,
@@ -3214,6 +3459,97 @@ fn render_node_row(
                                         p.warn_text,
                                         p.panel,
                                     ))
+                                })
+                                .when_some(vpn_runtime, |d, vpn| {
+                                    let (label, fg, bg) = match vpn.state {
+                                        VpnEndpointState::Connected => (
+                                            super::tr(lang, "已连接", "Connected"),
+                                            p.ok_text,
+                                            p.success.opacity(SEMANTIC_ALPHA),
+                                        ),
+                                        VpnEndpointState::AuthPending => (
+                                            super::tr(lang, "待认证", "Auth required"),
+                                            p.warn_text,
+                                            p.warning.opacity(SEMANTIC_ALPHA),
+                                        ),
+                                        VpnEndpointState::Connecting => (
+                                            super::tr(lang, "连接中", "Connecting"),
+                                            p.muted_fg,
+                                            p.panel_alt,
+                                        ),
+                                        VpnEndpointState::Error => (
+                                            super::tr(lang, "连接异常", "VPN error"),
+                                            p.danger_text,
+                                            p.danger.opacity(SEMANTIC_ALPHA),
+                                        ),
+                                    };
+                                    let tip = if let Some(chal) = &vpn.challenge {
+                                        if !chal.previous_error.is_empty() {
+                                            chal.previous_error.clone()
+                                        } else if !chal.message.is_empty() {
+                                            chal.message.clone()
+                                        } else if chal.kind == VpnChallengeKind::OpenUrl {
+                                            super::tr(
+                                                lang,
+                                                "需要在浏览器完成 SSO 登录",
+                                                "Browser SSO sign-in required",
+                                            )
+                                            .to_string()
+                                        } else {
+                                            super::tr(
+                                                lang,
+                                                "需要完成交互式认证",
+                                                "Interactive authentication required",
+                                            )
+                                            .to_string()
+                                        }
+                                    } else if !vpn.error.is_empty() {
+                                        vpn.error.clone()
+                                    } else if let Some(tunnel) = &vpn.tunnel {
+                                        let mut parts = Vec::new();
+                                        if let Some(ip) =
+                                            tunnel.ipv4.first().or_else(|| tunnel.ipv6.first())
+                                        {
+                                            parts.push(ip.clone());
+                                        }
+                                        if !tunnel.cipher.is_empty() {
+                                            parts.push(tunnel.cipher.clone());
+                                        }
+                                        if tunnel.mtu > 0 {
+                                            parts.push(format!("MTU {}", tunnel.mtu));
+                                        }
+                                        parts.join(" · ")
+                                    } else {
+                                        vpn.state_text.clone()
+                                    };
+                                    let badge = div()
+                                        .id(SharedString::from(format!("vpn-state-{row_key}")))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(bg)
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .when(vpn.state == VpnEndpointState::AuthPending, |b| {
+                                            b.child(
+                                                Icon::new(IconName::TriangleAlert).size(px(12.)),
+                                            )
+                                        })
+                                        .when(vpn.state == VpnEndpointState::Connected, |b| {
+                                            b.child(Icon::new(IconName::Check).size(px(12.)))
+                                        })
+                                        .child(label)
+                                        .when(!tip.is_empty(), |b| {
+                                            let tip = SharedString::from(tip);
+                                            b.tooltip(move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            })
+                                        });
+                                    d.child(badge)
                                 }),
                         )
                         .child(div().flex().items_center().gap_2().min_w(px(0.)).child(

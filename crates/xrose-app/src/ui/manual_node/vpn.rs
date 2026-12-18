@@ -35,6 +35,7 @@ pub(super) struct VpnForm {
     reported_os: Entity<InputState>,
     pub disable_udp: bool,
     pub use_pushed_dns: bool,
+    pub interactive_auth: bool,
     openvpn: OpenVpnOptions,
     openconnect: OpenConnectOptions,
 }
@@ -65,6 +66,7 @@ impl VpnForm {
             reported_os: text(window, cx, ""),
             disable_udp: false,
             use_pushed_dns: true,
+            interactive_auth: false,
             openvpn: OpenVpnOptions::default(),
             openconnect: OpenConnectOptions::default(),
         }
@@ -77,6 +79,7 @@ impl VpnForm {
         self.openvpn = draft.openvpn.clone();
         self.openconnect = draft.openconnect.clone();
         self.disable_udp = draft.openconnect.disable_udp;
+        self.interactive_auth = draft.openvpn.interactive_auth;
         self.use_pushed_dns = if draft.protocol == Protocol::Openconnect {
             draft.openconnect.use_pushed_dns
         } else {
@@ -154,6 +157,7 @@ impl VpnForm {
             let mut o = self.openvpn.clone();
             o.certificates = certificates;
             o.use_pushed_dns = self.use_pushed_dns;
+            o.interactive_auth = self.interactive_auth;
             o.mtu = mtu;
             o.data_ciphers = list(&self.ciphers);
             o.fallback_cipher = text(&self.fallback_cipher);

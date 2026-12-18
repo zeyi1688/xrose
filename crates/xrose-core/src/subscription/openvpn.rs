@@ -3,9 +3,10 @@
 use super::parse::{ParsedSubscription, SourceFormat};
 use crate::model::{Node, NodeSource, OpenVpnOptions, Protocol};
 use crate::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn detect(content: &str) -> bool {
+pub(crate) fn detect(content: &str) -> bool {
+    let content = content.trim_start_matches('\u{feff}');
     content.lines().any(|line| {
         let line = line.trim();
         line == "client" || line.starts_with("remote ") || line.starts_with("remote\t")
@@ -23,7 +24,8 @@ pub(super) fn parse(content: &str) -> ParsedSubscription {
     }
 }
 
-fn parse_profile(content: &str) -> Result<ParsedSubscription> {
+pub(crate) fn parse_profile(content: &str) -> Result<ParsedSubscription> {
+    let content = content.trim_start_matches('\u{feff}');
     let mut result = ParsedSubscription {
         format: SourceFormat::OpenVpn,
         ..Default::default()
@@ -75,12 +77,30 @@ fn parse_profile(content: &str) -> Result<ParsedSubscription> {
     if active.is_some() {
         return Err(Error::config("OpenVPN 内嵌证书或凭据块未闭合"));
     }
+    let mut ignored_unknown = BTreeSet::new();
+    for fields in &directives {
+        if fields[0] == "ignore-unknown-option" {
+            if fields.len() < 2 {
+                return Err(Error::config("OpenVPN ignore-unknown-option 缺少参数"));
+            }
+            for option in &fields[1..] {
+                let normalized = option.trim_start_matches("--");
+                if !normalized.is_empty() {
+                    ignored_unknown.insert(normalized.to_string());
+                }
+            }
+        }
+    }
     let mut remotes = Vec::new();
     let mut port = 1194;
     let mut username = None;
     let mut password = None;
     let mut server_name = None;
     let mut auth_required = false;
+    let mut unmapped_lifecycle: Vec<&'static str> = Vec::new();
+    let mut skipped_block_outside_dns = false;
+    let mut skipped_redirect_gateway = false;
+    let mut skipped_ignored_unknown = false;
     for fields in directives {
         let key = fields[0].as_str();
         let value = || {
@@ -95,7 +115,7 @@ fn parse_profile(content: &str) -> Result<ParsedSubscription> {
                 .map_err(|_| Error::config(format!("OpenVPN {key} 必须为整数")))
         };
         match key {
-            "client" | "tls-client" | "pull" => {}
+            "client" | "tls-client" | "pull" | "ignore-unknown-option" => {}
             "dev" => {
                 if !value()?.starts_with("tun") {
                     return Err(Error::config("仅支持 OpenVPN TUN 客户端，不支持 TAP"));
@@ -125,6 +145,32 @@ fn parse_profile(content: &str) -> Result<ParsedSubscription> {
                 if fields.get(1).is_some_and(|v| v != "[inline]") {
                     return Err(external_file());
                 }
+            }
+            "auth-retry" => match value()? {
+                "none" | "nointeract" => options.interactive_auth = false,
+                "interact" => options.interactive_auth = true,
+                _ => {
+                    return Err(Error::config(
+                        "OpenVPN auth-retry 仅支持 none / nointeract / interact",
+                    ));
+                }
+            },
+            "static-challenge" => {
+                let prompt = value()?.trim();
+                if prompt.is_empty() {
+                    return Err(Error::config("OpenVPN static-challenge 缺少提示文本"));
+                }
+                let echo = match fields.get(2).map(String::as_str) {
+                    Some("0") => false,
+                    Some("1") => true,
+                    _ => {
+                        return Err(Error::config(
+                            "OpenVPN static-challenge 回显标志必须为 0 或 1",
+                        ));
+                    }
+                };
+                options.static_challenge = prompt.to_string();
+                options.static_challenge_echo = echo;
             }
             "ca" | "cert" | "key" | "tls-auth" | "tls-crypt" | "tls-crypt-v2" => {
                 if value()? != "[inline]" || !blocks.contains_key(key) {
@@ -171,22 +217,58 @@ fn parse_profile(content: &str) -> Result<ParsedSubscription> {
                     fields.get(1).cloned().unwrap_or_else(|| "adaptive".into())
             }
             "allow-compression" => options.allow_compression = value()?.into(),
-            "nobind" | "persist-key" | "persist-tun" | "verb" | "mute" | "resolv-retry"
-            | "auth-nocache" | "remote-random" => {
-                result.warnings.push(format!(
-                    "OpenVPN {key} 未映射，连接生命周期由 Xrose 和内核管理"
-                ));
+            "nobind"
+            | "persist-key"
+            | "persist-tun"
+            | "verb"
+            | "mute"
+            | "resolv-retry"
+            | "auth-nocache"
+            | "remote-random"
+            | "mute-replay-warnings"
+            | "explicit-exit-notify" => {
+                let label = match key {
+                    "nobind" => "nobind",
+                    "persist-key" => "persist-key",
+                    "persist-tun" => "persist-tun",
+                    "verb" => "verb",
+                    "mute" => "mute",
+                    "resolv-retry" => "resolv-retry",
+                    "auth-nocache" => "auth-nocache",
+                    "remote-random" => "remote-random",
+                    "mute-replay-warnings" => "mute-replay-warnings",
+                    "explicit-exit-notify" => "explicit-exit-notify",
+                    _ => unreachable!(),
+                };
+                if !unmapped_lifecycle.contains(&label) {
+                    unmapped_lifecycle.push(label);
+                }
             }
-            "route" | "route-ipv6" | "redirect-gateway" | "redirect-private" | "route-nopull"
-            | "dhcp-option" => {
+            "block-outside-dns" => {
+                skipped_block_outside_dns = true;
+            }
+            "setenv"
+                if fields.get(1).map(String::as_str) == Some("opt")
+                    && fields.get(2).map(String::as_str) == Some("block-outside-dns") =>
+            {
+                skipped_block_outside_dns = true;
+            }
+            "redirect-gateway" | "redirect-private" => {
+                skipped_redirect_gateway = true;
+            }
+            "route" | "route-ipv6" | "route-nopull" | "dhcp-option" => {
                 return Err(Error::config(
                     "OpenVPN 配置含本地路由或 DNS 指令，请在 Xrose 中配置对应路由 / DNS 后移除这些指令再导入",
                 ));
             }
             _ => {
-                return Err(Error::config(
-                    "OpenVPN 配置包含当前不支持的指令，未导入该配置",
-                ));
+                if ignored_unknown.contains(key) && !is_disallowed_ignored_option(key) {
+                    skipped_ignored_unknown = true;
+                } else {
+                    return Err(Error::config(
+                        "OpenVPN 配置包含当前不支持的指令，未导入该配置",
+                    ));
+                }
             }
         }
     }
@@ -216,9 +298,18 @@ fn parse_profile(content: &str) -> Result<ParsedSubscription> {
         username = Some(lines[0].to_string());
         password = Some(lines[1].to_string());
     } else if auth_required {
-        result
-            .warnings
-            .push("OpenVPN 需要账号密码，请编辑导入的节点补充凭据".into());
+        if options.certificates.certificate_pem.is_empty() {
+            options.interactive_auth = true;
+            result.warnings.push(
+                "OpenVPN 未包含内嵌凭据，已启用交互式认证；启动后可直接完成登录，或编辑节点补充凭据"
+                    .into(),
+            );
+        } else {
+            result.warnings.push(
+                "OpenVPN 包含 auth-user-pass，请编辑节点补充凭据，或启动后通过 SSO / 交互式认证完成登录"
+                    .into(),
+            );
+        }
     }
     options.validate()?;
     if remotes.is_empty() {
@@ -228,6 +319,28 @@ fn parse_profile(content: &str) -> Result<ParsedSubscription> {
         result
             .warnings
             .push("多个 OpenVPN remote 已拆分为独立节点，可添加到出站组".into());
+    }
+    if !unmapped_lifecycle.is_empty() {
+        result.warnings.push(format!(
+            "OpenVPN 客户端选项（{}）未映射，连接生命周期由 Xrose 和内核管理",
+            unmapped_lifecycle.join("、")
+        ));
+    }
+    if skipped_block_outside_dns {
+        result
+            .warnings
+            .push("OpenVPN block-outside-dns 未映射，DNS 策略由 Xrose 和内核管理".into());
+    }
+    if skipped_redirect_gateway {
+        result.warnings.push(
+            "OpenVPN redirect-gateway / redirect-private 未映射，流量分流由 Xrose 路由规则与出站组管理"
+                .into(),
+        );
+    }
+    if skipped_ignored_unknown {
+        result
+            .warnings
+            .push("OpenVPN 已按 ignore-unknown-option 跳过不支持的可选指令".into());
     }
     for (host, remote_port, transport) in remotes {
         let port = remote_port.unwrap_or(port);
@@ -257,6 +370,33 @@ fn parse_profile(content: &str) -> Result<ParsedSubscription> {
         result.nodes.push(node);
     }
     Ok(result)
+}
+
+fn is_disallowed_ignored_option(key: &str) -> bool {
+    matches!(
+        key,
+        "up" | "down"
+            | "route-up"
+            | "route-pre-down"
+            | "client-connect"
+            | "client-disconnect"
+            | "auth-user-pass-verify"
+            | "tls-verify"
+            | "ipchange"
+            | "learn-address"
+            | "plugin"
+            | "script-security"
+            | "askpass"
+            | "pkcs12"
+            | "secret"
+            | "dh"
+            | "crl-verify"
+            | "capath"
+            | "config"
+            | "http-proxy"
+            | "socks-proxy"
+            | "management"
+    )
 }
 
 fn external_file() -> Error {
@@ -369,5 +509,79 @@ mod tests {
         assert_eq!(parsed.format, SourceFormat::OpenVpn);
         assert_eq!(parsed.nodes.len(), 1);
         assert!(parsed.warnings.iter().any(|s| s.contains("补充凭据")));
+    }
+
+    #[test]
+    fn imports_windows_client_profile_with_block_outside_dns_and_ignore_unknown_option() {
+        let profile = "\u{feff}client\r\ndev tun\r\nproto udp\r\nremote vpn.example 1194\r\nresolv-retry infinite\r\nnobind\r\ncomp-lzo\r\npersist-key\r\npersist-tun\r\nremote-cert-tls server\r\nauth-user-pass\r\nauth-nocache\r\nauth SHA512\r\ncipher AES-256-CBC\r\nignore-unknown-option block-outside-dns custom-client-flag\r\nblock-outside-dns\r\ncustom-client-flag sensitive-fixture-token\r\nreneg-sec 0\r\nverb 3\r\n<ca>\r\n-----BEGIN CERTIFICATE-----\r\nZmFrZQ==\r\n-----END CERTIFICATE-----\r\n</ca>\r\n<tls-crypt>\r\n-----BEGIN OpenVPN Static key V1-----\r\n00112233445566778899aabbccddeeff\r\n-----END OpenVPN Static key V1-----\r\n</tls-crypt>\r\n";
+        let parsed = parse(profile);
+        assert_eq!(parsed.nodes.len(), 1, "{:?}", parsed.warnings);
+        let node = &parsed.nodes[0];
+        let options = node.credentials.openvpn.as_ref().unwrap();
+        assert_eq!(options.transport, "udp");
+        assert_eq!(options.compression_lzo, "adaptive");
+        assert_eq!(options.auth_digest, "SHA512");
+        assert_eq!(options.fallback_cipher, "AES-256-CBC");
+        assert_eq!(options.control_mode, "tls_crypt");
+        assert_eq!(options.renegotiate_seconds, Some(0));
+        assert!(parsed.warnings.iter().any(|w| w.contains("补充凭据")));
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains("block-outside-dns"))
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains("ignore-unknown-option"))
+        );
+        assert!(
+            !parsed
+                .warnings
+                .join(" ")
+                .contains("sensitive-fixture-token")
+        );
+    }
+
+    #[test]
+    fn supports_setenv_opt_block_outside_dns_and_blocks_disallowed_ignore_unknown_options() {
+        let parsed = parse(
+            "client\ndev tun\nremote vpn.example 1194\nsetenv opt block-outside-dns\nmute-replay-warnings\nexplicit-exit-notify 1\n",
+        );
+        assert_eq!(parsed.nodes.len(), 1, "{:?}", parsed.warnings);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains("block-outside-dns"))
+        );
+
+        let rejected_script =
+            parse("client\nremote vpn.example 1194\nignore-unknown-option up\nup /tmp/run.sh\n");
+        assert!(rejected_script.nodes.is_empty());
+
+        let rejected_route = parse(
+            "client\nremote vpn.example 1194\nignore-unknown-option route\nroute 198.51.100.0 255.255.255.0\n",
+        );
+        assert!(rejected_route.nodes.is_empty());
+    }
+
+    #[test]
+    fn imports_redirect_gateway_interactive_auth_and_static_challenge_profiles() {
+        let profile = "client\ndev tun\nproto udp\nremote vpn.example 31194\nredirect-gateway def1\nauth-user-pass\nauth-retry interact\nstatic-challenge \"Enter OTP\" 1\n<ca>\n-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n</ca>\n";
+        let parsed = parse(profile);
+        assert_eq!(parsed.nodes.len(), 1, "{:?}", parsed.warnings);
+        let options = parsed.nodes[0].credentials.openvpn.as_ref().unwrap();
+        assert!(options.interactive_auth);
+        assert_eq!(options.static_challenge, "Enter OTP");
+        assert!(options.static_challenge_echo);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains("redirect-gateway"))
+        );
     }
 }

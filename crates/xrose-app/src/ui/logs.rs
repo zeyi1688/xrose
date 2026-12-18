@@ -389,7 +389,7 @@ impl AppView {
                             div()
                                 .flex_1()
                                 .min_w(px(160.))
-                                .child(Input::new(&self.log_search)),
+                                .child(Input::new(&self.log_search).cleanable(true)),
                         )
                         .child(self.log_source_filter(p, cx))
                         .child(self.log_level_filter(p, cx)),

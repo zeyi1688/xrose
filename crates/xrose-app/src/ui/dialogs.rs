@@ -7,17 +7,19 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{Dialog, DialogEntrance};
-use gpui_kit::component::input::Textarea;
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use xrose_core::model::Node;
+use xrose_core::runtime::{VpnChallenge, VpnChallengeKind};
 use xrose_core::service::ToastLevel;
+use xrose_core::settings::Language;
 
 use super::{
-    AppView, Page,
+    AppView, Page, VpnAuthDialogState,
     theme::{self, DIALOG_WIDE, DIALOG_WIDTH, Palette, palette},
-    widgets::{ChoiceGroup, FieldWidth, dialog_field, dialog_field_with_desc},
+    widgets::{ChoiceGroup, FieldWidth, dialog_field, dialog_field_with_desc, form_feedback},
 };
 
 /// Shared motion policy for form, detail, and confirmation dialogs.
@@ -507,6 +509,9 @@ impl AppView {
                         .gap_3()
                         .min_w(px(0.))
                         .pb_1()
+                        .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                            this.drop_files_into_import(paths, window, cx);
+                        }))
                         .capture_action(cx.listener(
                             |this, _: &gpui_base::input::Paste, window, cx| {
                                 if this.paste_into_import(window, cx) {
@@ -516,8 +521,8 @@ impl AppView {
                         ))
                         .child(Textarea::new(&self.import_input))
                         .child(div().text_sm().text_color(p.muted_fg).child(self.tr(
-                            "支持 v2rayN、Shadowrocket 分享链接，以及 Clash YAML、SIP008 和 sing-box JSON。",
-                            "Supports v2rayN and Shadowrocket share links, Clash YAML, SIP008 and sing-box JSON.",
+                            "支持 v2rayN、Shadowrocket 分享链接，以及 Clash YAML、SIP008、sing-box JSON 与 OpenVPN (.ovpn)。",
+                            "Supports v2rayN and Shadowrocket share links, Clash YAML, SIP008, sing-box JSON and OpenVPN (.ovpn).",
                         ))),
                 )
                 .footer(dialog_footer(
@@ -528,6 +533,15 @@ impl AppView {
                         .flex_wrap()
                         .justify_end()
                         .gap_2()
+                        .child(
+                            Button::new("import-file")
+                                .icon(IconName::FolderOpen)
+                                .label(self.tr("选择文件", "Choose file"))
+                                .disabled(self.import_busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_node_import_file(window, cx);
+                                })),
+                        )
                         .child(self.scan_button(cx))
                         .child(
                             Button::new("import-clipboard")
@@ -577,6 +591,365 @@ impl AppView {
         self.show_import_box = false;
         self.show_subscription_form = false;
         cx.notify();
+    }
+
+    pub(crate) fn open_vpn_auth_dialog(
+        &mut self,
+        node_id: String,
+        node_name: String,
+        challenge: &VpnChallenge,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let username = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::tr(lang, "输入用户名", "Enter username"))
+                .default_value(challenge.username.clone())
+        });
+        let password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(crate::i18n::tr(lang, "输入密码", "Enter password"))
+        });
+        let secret = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(!challenge.echo)
+                .placeholder(crate::i18n::tr(
+                    lang,
+                    "输入验证码或质询口令",
+                    "Enter verification code",
+                ))
+        });
+        for input in [&username, &password, &secret] {
+            cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(state) = &mut this.vpn_auth_dialog
+                        && state.error.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_vpn_auth_dialog(window, cx);
+                }
+                _ => {}
+            })
+            .detach();
+        }
+        let focus_target = match challenge.kind {
+            VpnChallengeKind::Credentials => {
+                if challenge.username.is_empty() {
+                    username.focus_handle(cx)
+                } else {
+                    password.focus_handle(cx)
+                }
+            }
+            _ => secret.focus_handle(cx),
+        };
+        self.vpn_auth_dialog = Some(VpnAuthDialogState {
+            node_id,
+            node_name,
+            challenge_id: challenge.id.clone(),
+            username,
+            password,
+            secret,
+            error: None,
+        });
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |this, cx| this.vpn_auth_dialog_view(dialog, window, cx))
+            } else {
+                dialog
+            }
+        });
+        focus_target.focus(window, cx);
+        cx.notify();
+    }
+
+    fn submit_vpn_auth_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let Some(state) = &self.vpn_auth_dialog else {
+            return;
+        };
+        let node_id = state.node_id.clone();
+        let challenge_id = state.challenge_id.clone();
+        let live_challenge = self
+            .snapshot
+            .runtime
+            .vpn_endpoints
+            .get(&node_id)
+            .and_then(|rt| rt.challenge.as_ref())
+            .filter(|c| c.id == challenge_id)
+            .cloned();
+        let Some(challenge) = live_challenge else {
+            self.vpn_auth_dialog = None;
+            window.close_dialog(cx);
+            return;
+        };
+        let username = state.username.read(cx).value().trim().to_string();
+        let password = state.password.read(cx).value().to_string();
+        let secret = state.secret.read(cx).value().trim().to_string();
+
+        let validation_err = match challenge.kind {
+            VpnChallengeKind::Credentials => {
+                if username.is_empty() {
+                    Some(
+                        crate::i18n::tr(lang, "用户名不能为空", "Username is required").to_string(),
+                    )
+                } else if !challenge.secret_message.is_empty() && secret.is_empty() {
+                    Some(
+                        crate::i18n::tr(
+                            lang,
+                            "请输入验证码或质询口令",
+                            "Verification code is required",
+                        )
+                        .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
+            VpnChallengeKind::Secret => {
+                if secret.is_empty() {
+                    Some(
+                        crate::i18n::tr(
+                            lang,
+                            "请输入验证码或质询口令",
+                            "Verification code is required",
+                        )
+                        .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(err) = validation_err {
+            if let Some(state) = &mut self.vpn_auth_dialog {
+                state.error = Some(err);
+            }
+            cx.notify();
+            return;
+        }
+        let submit_user = match challenge.kind {
+            VpnChallengeKind::Credentials => username,
+            VpnChallengeKind::Secret => challenge.username,
+            _ => String::new(),
+        };
+        let submit_pass = match challenge.kind {
+            VpnChallengeKind::Credentials => password,
+            _ => String::new(),
+        };
+        self.service.submit_openvpn_challenge(
+            node_id,
+            challenge_id,
+            submit_user,
+            submit_pass,
+            secret,
+        );
+        self.vpn_auth_dialog = None;
+        window.close_dialog(cx);
+        self.sync(cx);
+    }
+
+    fn vpn_auth_dialog_view(
+        &mut self,
+        dialog: Dialog,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Dialog {
+        let p = palette(cx);
+        let lang = self.lang();
+        let view = cx.entity().downgrade();
+        let Some(state) = &self.vpn_auth_dialog else {
+            return dialog;
+        };
+        let node_id = state.node_id.clone();
+        let node_name = state.node_name.clone();
+        let challenge_id = state.challenge_id.clone();
+        let error = state.error.clone();
+        let username_input = state.username.clone();
+        let password_input = state.password.clone();
+        let secret_input = state.secret.clone();
+        let live_challenge = self
+            .snapshot
+            .runtime
+            .vpn_endpoints
+            .get(&node_id)
+            .and_then(|rt| rt.challenge.as_ref())
+            .filter(|c| c.id == challenge_id)
+            .cloned();
+
+        let title: SharedString = format!(
+            "{} · {node_name}",
+            crate::i18n::tr(lang, "OpenVPN 认证", "OpenVPN authentication")
+        )
+        .into();
+
+        let dialog = dialog_shell(dialog, title, DIALOG_WIDTH, &p)
+            .overlay_closable(false)
+            .on_close(move |_, _, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.vpn_auth_dialog = None;
+                    cx.notify();
+                });
+            });
+
+        let Some(challenge) = live_challenge else {
+            return dialog
+                .child(div().text_sm().text_color(p.muted_fg).child(self.tr(
+                    "该认证请求已完成、取消或已超时。",
+                    "This authentication challenge has completed, been canceled, or timed out.",
+                )))
+                .footer(dialog_footer(
+                    &p,
+                    None,
+                    Button::new("vpn-auth-ended-close")
+                        .label(self.tr("关闭", "Close"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.vpn_auth_dialog = None;
+                            window.close_dialog(cx);
+                        })),
+                ));
+        };
+
+        let remaining_secs = challenge
+            .deadline
+            .map(|d| (d - xrose_core::util::now_unix()).max(0));
+        let mut body = div().flex().flex_col().gap_3().min_w(px(0.));
+        if !challenge.message.is_empty() && challenge.kind != VpnChallengeKind::Secret {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(p.fg)
+                    .child(challenge.message.clone()),
+            );
+        }
+        if !challenge.previous_error.is_empty() {
+            body = body.child(form_feedback(challenge.previous_error.clone(), false, &p));
+        }
+        if let Some(secs) = remaining_secs {
+            let text = if lang == Language::Zh {
+                format!("请在 {secs} 秒内完成认证")
+            } else {
+                format!("Complete authentication within {secs}s")
+            };
+            body = body.child(div().text_xs().text_color(p.warn_text).child(text));
+        }
+
+        match challenge.kind {
+            VpnChallengeKind::Credentials => {
+                body = body
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted_fg)
+                                    .child(self.tr("用户名", "Username")),
+                            )
+                            .child(Input::new(&username_input)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted_fg)
+                                    .child(self.tr("密码", "Password")),
+                            )
+                            .child(Input::new(&password_input).mask_toggle()),
+                    );
+                if !challenge.secret_message.is_empty() {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted_fg)
+                                    .child(challenge.secret_message.clone()),
+                            )
+                            .child(if challenge.echo {
+                                Input::new(&secret_input)
+                            } else {
+                                Input::new(&secret_input).mask_toggle()
+                            }),
+                    );
+                }
+            }
+            VpnChallengeKind::Secret => {
+                if !challenge.username.is_empty() && !self.hide_ips {
+                    body = body.child(div().text_xs().text_color(p.muted_fg).child(format!(
+                        "{}：{}",
+                        self.tr("账号", "Account"),
+                        challenge.username
+                    )));
+                }
+                let prompt: SharedString = if challenge.message.trim().is_empty() {
+                    self.tr("动态验证码", "Verification code")
+                } else {
+                    challenge.message.clone().into()
+                };
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(p.muted_fg).child(prompt))
+                        .child(if challenge.echo {
+                            Input::new(&secret_input)
+                        } else {
+                            Input::new(&secret_input).mask_toggle()
+                        }),
+                );
+            }
+            _ => {}
+        }
+
+        let cancel_node_id = node_id.clone();
+        let cancel_challenge_id = challenge_id.clone();
+        dialog.child(body).footer(dialog_footer(
+            &p,
+            error,
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("vpn-auth-cancel")
+                        .label(self.tr("取消认证", "Cancel auth"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.service.cancel_openvpn_challenge(
+                                cancel_node_id.clone(),
+                                cancel_challenge_id.clone(),
+                            );
+                            this.vpn_auth_dialog = None;
+                            window.close_dialog(cx);
+                            this.sync(cx);
+                        })),
+                )
+                .child(
+                    Button::new("vpn-auth-submit")
+                        .primary()
+                        .label(self.tr("提交", "Submit"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_vpn_auth_dialog(window, cx);
+                        })),
+                ),
+        ))
     }
 
     pub(super) fn open_share_qr(

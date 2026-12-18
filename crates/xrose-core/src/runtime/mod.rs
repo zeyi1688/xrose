@@ -6,6 +6,7 @@ pub mod latency;
 pub mod location;
 pub mod probe;
 pub mod reachability;
+pub mod vpn_api;
 pub mod xray_stats;
 
 pub use clash::{ClashClient, ClashConnection, ClashProxy, ConnectionsResponse};
@@ -15,6 +16,9 @@ pub use health::{
     ProfileEvaluation, ReachabilityCheckStatus, ReachabilityReport, ServiceCheckResult,
 };
 pub use latency::{LatencyResult, tcping, test_many};
+pub use vpn_api::{
+    VpnChallenge, VpnChallengeKind, VpnEndpointRuntime, VpnEndpointState, VpnTunnelInfo,
+};
 pub use xray_stats::{XrayStatsClient, XrayTraffic};
 
 use std::collections::VecDeque;

@@ -4,10 +4,10 @@
 
 use gpui_base::Disableable;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Sizable};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use xrose_core::model::{Node, Transport};
@@ -16,7 +16,8 @@ use xrose_core::runtime::health::{
     ServiceCheckResult,
 };
 use xrose_core::runtime::location::NodeLocation;
-use xrose_core::service::HttpTestTarget;
+use xrose_core::runtime::{VpnChallengeKind, VpnEndpointRuntime, VpnEndpointState};
+use xrose_core::service::{HttpTestTarget, ToastLevel};
 use xrose_core::settings::Language;
 use xrose_core::util::{format_bytes, format_speed};
 
@@ -36,6 +37,8 @@ pub(super) struct DetailPanelProps<'a> {
     pub chain_subtitle: Option<&'a str>,
     pub location: Option<&'a NodeLocation>,
     pub health: Option<&'a NodeHealthView>,
+    pub vpn_runtime: Option<&'a VpnEndpointRuntime>,
+    pub vpn_auth_busy: bool,
     pub selected: bool,
     pub hide_ips: bool,
     pub offline_exit: bool,
@@ -381,6 +384,45 @@ fn build_info_items(props: &DetailPanelProps<'_>) -> Vec<InfoItem> {
         .into(),
         mono: false,
     });
+    if let Some(vpn) = props.vpn_runtime {
+        let status_label = match vpn.state {
+            VpnEndpointState::Connected => tr(lang, "已连接", "Connected"),
+            VpnEndpointState::AuthPending => tr(lang, "等待认证", "Authentication required"),
+            VpnEndpointState::Connecting => tr(lang, "连接中", "Connecting"),
+            VpnEndpointState::Error => tr(lang, "连接异常", "Connection error"),
+        };
+        let status_value = if !vpn.error.is_empty() {
+            format!("{status_label} · {}", vpn.error)
+        } else if !vpn.state_text.is_empty() && vpn.state != VpnEndpointState::Connected {
+            format!("{status_label} · {}", vpn.state_text)
+        } else {
+            status_label.to_string()
+        };
+        items.push(InfoItem {
+            label: tr(lang, "VPN 运行状态", "VPN status"),
+            value: status_value.into(),
+            mono: false,
+        });
+        if let Some(tunnel) = &vpn.tunnel {
+            let mut parts = Vec::new();
+            if let Some(ip) = tunnel.ipv4.first().or_else(|| tunnel.ipv6.first()) {
+                parts.push(ip.clone());
+            }
+            if !tunnel.cipher.is_empty() {
+                parts.push(tunnel.cipher.clone());
+            }
+            if tunnel.mtu > 0 {
+                parts.push(format!("MTU {}", tunnel.mtu));
+            }
+            if !parts.is_empty() {
+                items.push(InfoItem {
+                    label: tr(lang, "VPN 隧道", "VPN tunnel"),
+                    value: parts.join(" · ").into(),
+                    mono: true,
+                });
+            }
+        }
+    }
     items
 }
 
@@ -469,6 +511,220 @@ pub(super) fn render_node_detail_panel(
         .flex()
         .flex_col()
         .gap_3()
+        .when_some(
+            props.vpn_runtime.and_then(|rt| rt.challenge.as_ref()),
+            |d, challenge| {
+                let node_id = props.node.id.clone();
+                let node_name = if props.hide_ips {
+                    xrose_core::privacy::mask_magic_dns_suffix(&props.node.name)
+                } else {
+                    props.node.name.clone()
+                };
+                let chal = challenge.clone();
+                let chal_id = challenge.id.clone();
+                let auth_busy = props.vpn_auth_busy;
+                let remaining = challenge
+                    .deadline
+                    .map(|dl| (dl - xrose_core::util::now_unix()).max(0));
+                let subtitle = if !challenge.previous_error.is_empty() {
+                    challenge.previous_error.clone()
+                } else if !challenge.message.is_empty() {
+                    challenge.message.clone()
+                } else if challenge.kind == VpnChallengeKind::OpenUrl {
+                    tr(
+                        lang,
+                        "请在浏览器完成 SSO 登录，完成后隧道将自动恢复。",
+                        "Complete SSO sign-in in your browser; the tunnel connects automatically afterwards.",
+                    )
+                    .to_string()
+                } else {
+                    tr(
+                        lang,
+                        "服务端要求输入认证信息以完成连接。",
+                        "The VPN server requires authentication to complete the connection.",
+                    )
+                    .to_string()
+                };
+                d.child(
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(p.warning)
+                        .bg(p.warning.opacity(SEMANTIC_ALPHA))
+                        .px_3()
+                        .py_2p5()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size(px(15.))
+                                        .text_color(p.warn_text),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.warn_text)
+                                                        .child(match challenge.kind {
+                                                            VpnChallengeKind::OpenUrl => {
+                                                                tr(lang, "需要 SSO 浏览器登录", "Browser SSO sign-in required")
+                                                            }
+                                                            VpnChallengeKind::Credentials => {
+                                                                tr(lang, "需要输入认证凭据", "Credentials required")
+                                                            }
+                                                            VpnChallengeKind::Secret => {
+                                                                tr(lang, "需要输入动态验证码", "Verification code required")
+                                                            }
+                                                            VpnChallengeKind::Message => {
+                                                                tr(lang, "认证提示", "Authentication notice")
+                                                            }
+                                                        }),
+                                                )
+                                                .when_some(remaining, |row, secs| {
+                                                    let label = if lang == Language::Zh {
+                                                        format!("剩余 {secs} 秒")
+                                                    } else {
+                                                        format!("{secs}s left")
+                                                    };
+                                                    row.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted_fg)
+                                                            .child(label),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.fg)
+                                                .child(subtitle),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .when(challenge.kind == VpnChallengeKind::OpenUrl, |row| {
+                                    let url_open = chal.url.clone();
+                                    let url_copy = chal.url.clone();
+                                    row.child(
+                                        Button::new(SharedString::from(format!(
+                                            "detail-vpn-sso-open-{row_key}"
+                                        )))
+                                        .compact()
+                                        .h(px(crate::ui::theme::CONTROL_HEIGHT))
+                                        .primary()
+                                        .icon(IconName::ExternalLink)
+                                        .label(tr(lang, "在浏览器登录", "Sign in with browser"))
+                                        .disabled(auth_busy)
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.service.open_vpn_challenge_url(&url_open);
+                                        })),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "detail-vpn-sso-copy-{row_key}"
+                                        )))
+                                        .compact()
+                                        .h(px(crate::ui::theme::CONTROL_HEIGHT))
+                                        .icon(IconName::Copy)
+                                        .label(tr(lang, "复制链接", "Copy link"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                url_copy.clone(),
+                                            ));
+                                            this.service.toast(
+                                                ToastLevel::Success,
+                                                tr(lang, "已复制 SSO 登录链接", "Copied SSO login link")
+                                                    .to_string(),
+                                            );
+                                            this.sync(cx);
+                                        })),
+                                    )
+                                })
+                                .when(
+                                    matches!(
+                                        challenge.kind,
+                                        VpnChallengeKind::Credentials | VpnChallengeKind::Secret
+                                    ),
+                                    |row| {
+                                        let nid = node_id.clone();
+                                        let nname = node_name.clone();
+                                        let chal_for_modal = chal.clone();
+                                        let label = if challenge.kind == VpnChallengeKind::Secret {
+                                            tr(lang, "输入验证码", "Enter code")
+                                        } else {
+                                            tr(lang, "输入凭据", "Enter credentials")
+                                        };
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "detail-vpn-auth-input-{row_key}"
+                                            )))
+                                            .compact()
+                                            .h(px(crate::ui::theme::CONTROL_HEIGHT))
+                                            .primary()
+                                            .label(label)
+                                            .disabled(auth_busy)
+                                            .loading(auth_busy)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_vpn_auth_dialog(
+                                                    nid.clone(),
+                                                    nname.clone(),
+                                                    &chal_for_modal,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "detail-vpn-auth-cancel-{row_key}"
+                                    )))
+                                    .compact()
+                                    .h(px(crate::ui::theme::CONTROL_HEIGHT))
+                                    .ghost()
+                                    .label(tr(lang, "取消", "Cancel"))
+                                    .disabled(auth_busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.service.cancel_openvpn_challenge(
+                                            node_id.clone(),
+                                            chal_id.clone(),
+                                        );
+                                        this.sync(cx);
+                                    })),
+                                ),
+                        ),
+                )
+            },
+        )
         // Section 1: IP, protocol, address & connection metadata
         .child(
             div()

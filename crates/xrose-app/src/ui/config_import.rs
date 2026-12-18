@@ -208,8 +208,8 @@ impl AppView {
             directories: false,
             multiple: false,
             prompt: Some(self.tr(
-                "选择配置文件（YAML / JSON）",
-                "Select a configuration file (YAML / JSON)",
+                "选择配置文件（YAML / JSON / OVPN）",
+                "Select a configuration file (YAML / JSON / OVPN)",
             )),
         });
         let service = self.service.clone();
@@ -420,8 +420,8 @@ impl AppView {
                     )
                     .child(div().text_xs().text_color(p.muted_fg).child(tr(
                         lang,
-                        "支持自动识别 Clash / Mihomo YAML、sing-box JSON、Xray JSON 与 Xrose JSON 备份。解析后可先预览摘要、勾选导入模块，再选择合并或覆盖。",
-                        "Automatically detects Clash / Mihomo YAML, sing-box JSON, Xray JSON, and Xrose JSON backups. You can review the summary, select sections, and choose merge or replace before applying.",
+                        "支持自动识别 Clash / Mihomo YAML、sing-box JSON、Xray JSON、OpenVPN (.ovpn) 与 Xrose JSON 备份。解析后可先预览摘要、勾选导入模块，再选择合并或覆盖。",
+                        "Automatically detects Clash / Mihomo YAML, sing-box JSON, Xray JSON, OpenVPN (.ovpn), and Xrose JSON backups. You can review the summary, select sections, and choose merge or replace before applying.",
                     )))
                     .child(
                         div()

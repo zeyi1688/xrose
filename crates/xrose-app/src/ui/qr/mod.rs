@@ -126,6 +126,7 @@ enum BackgroundImport {
     NodeImportDialog {
         texts: Vec<String>,
         report: SharedImport,
+        replace_editor: bool,
     },
     ConfirmSubscription {
         url: String,
@@ -144,6 +145,11 @@ enum BackgroundImport {
 impl AppView {
     pub(super) fn accepts_import(&self, window: &mut Window, cx: &mut App) -> bool {
         matches!(self.page, Page::Nodes | Page::Subscriptions) && !window.has_active_dialog(cx)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn accepts_drop(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.accepts_import(window, cx) || (self.show_import_box && window.has_active_dialog(cx))
     }
 
     pub(super) fn init_import(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -169,7 +175,16 @@ impl AppView {
             cx.spawn_in(window, async move |view, cx| {
                 while let Some(input) = rx.recv().await {
                     let _ = view.update_in(cx, |this, window, cx| {
-                        if this.accepts_import(window, cx) {
+                        if this.show_import_box && window.has_active_dialog(cx) {
+                            this.process_import(
+                                vec![input],
+                                ImportTarget::NodeImportDialog,
+                                false,
+                                false,
+                                window,
+                                cx,
+                            );
+                        } else if this.accepts_import(window, cx) {
                             this.process_import(
                                 vec![input],
                                 ImportTarget::Direct,
@@ -406,6 +421,66 @@ impl AppView {
         }
     }
 
+    pub(super) fn drop_files_into_import(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.show_import_box {
+            return;
+        }
+        let inputs: Vec<Input> = paths.paths().iter().cloned().map(Input::File).collect();
+        let target = if inputs.len() == 1 {
+            ImportTarget::NodeImportDialog
+        } else {
+            ImportTarget::SubmitEditor
+        };
+        self.process_import(inputs, target, false, false, window, cx);
+    }
+
+    pub(super) fn pick_node_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let result = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(self.tr(
+                "选择节点配置或二维码文件（.ovpn / YAML / JSON / 图片）",
+                "Select a node config or QR image file (.ovpn / YAML / JSON / image)",
+            )),
+        });
+        let epoch = self.import_editor_epoch;
+        let error = self.tr(
+            "无法打开文件选择器，请重试",
+            "Could not open the file picker. Please retry.",
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let picked = result.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                if !this.show_import_box || this.import_editor_epoch != epoch {
+                    return;
+                }
+                match picked {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            this.process_import(
+                                vec![Input::File(path)],
+                                ImportTarget::NodeImportDialog,
+                                false,
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => this.import_problem(error.to_string(), window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn submit_editor_content(
         &mut self,
         text: String,
@@ -481,6 +556,8 @@ impl AppView {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
+                    let replace_editor =
+                        inputs.len() == 1 && matches!(inputs.first(), Some(Input::File(_)));
                     let mut texts = Vec::new();
                     let mut seen = std::collections::HashSet::new();
                     let mut errors = Vec::new();
@@ -521,7 +598,11 @@ impl AppView {
                             let mut report = SharedImport::default();
                             report.unreadable = unreadable;
                             report.errors = errors;
-                            BackgroundImport::NodeImportDialog { texts, report }
+                            BackgroundImport::NodeImportDialog {
+                                texts,
+                                report,
+                                replace_editor,
+                            }
                         }
                         ImportTarget::Direct => match plan_direct_import(&texts) {
                             DirectImportPlan::ConfirmSubscription { url, default_name } => {
@@ -543,6 +624,7 @@ impl AppView {
                                     report.subscriptions += part.subscriptions;
                                     report.duplicates += part.duplicates;
                                     report.unreadable |= part.unreadable;
+                                    report.warnings.extend(part.warnings);
                                     report.errors.extend(part.errors);
                                 }
                                 BackgroundImport::Applied { report }
@@ -557,6 +639,7 @@ impl AppView {
                                 report.subscriptions += part.subscriptions;
                                 report.duplicates += part.duplicates;
                                 report.unreadable |= part.unreadable;
+                                report.warnings.extend(part.warnings);
                                 report.errors.extend(part.errors);
                             }
                             BackgroundImport::Applied { report }
@@ -631,7 +714,11 @@ impl AppView {
                         window.refresh();
                         cx.notify();
                     }
-                    BackgroundImport::NodeImportDialog { texts, report } => {
+                    BackgroundImport::NodeImportDialog {
+                        texts,
+                        report,
+                        replace_editor,
+                    } => {
                         if !this.show_import_box || this.import_editor_epoch != epoch {
                             window.refresh();
                             cx.notify();
@@ -640,7 +727,9 @@ impl AppView {
                         if !texts.is_empty() {
                             let joined = texts.join("\n");
                             this.import_input.update(cx, |input, cx| {
-                                if from_qr {
+                                if replace_editor {
+                                    input.set_value(joined, window, cx);
+                                } else if from_qr {
                                     let existing = input.value().to_string();
                                     if existing.trim().is_empty() {
                                         input.set_value(joined, window, cx);
@@ -723,11 +812,16 @@ impl AppView {
                     BackgroundImport::Applied { report } => {
                         let mut feedback = Vec::new();
                         let added = report.nodes + report.subscriptions;
-                        if added > 0 {
+                        if report.nodes > 0 {
                             feedback.push(format!(
-                                "{} {} · {} {}",
+                                "{} {}",
                                 this.tr("新增节点", "Nodes added"),
-                                report.nodes,
+                                report.nodes
+                            ));
+                        }
+                        if report.subscriptions > 0 {
+                            feedback.push(format!(
+                                "{} {}",
                                 this.tr("新增订阅", "Subscriptions added"),
                                 report.subscriptions
                             ));
@@ -769,6 +863,15 @@ impl AppView {
                                 };
                                 this.service.toast(level, message);
                             }
+                        }
+                        if added > 0 && !report.warnings.is_empty() {
+                            let mut unique = Vec::new();
+                            for warning in report.warnings {
+                                if !unique.contains(&warning) {
+                                    unique.push(warning);
+                                }
+                            }
+                            this.service.toast(ToastLevel::Warning, unique.join("；"));
                         }
                         if same_editor
                             && target == ImportTarget::SubmitEditor

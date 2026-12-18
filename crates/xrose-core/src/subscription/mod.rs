@@ -9,6 +9,7 @@ pub mod parse;
 pub use fetch::{DEFAULT_USER_AGENT, FetchRequest, FetchResponse, FetchStatus, fetch_subscription};
 pub use links::parse_share_link;
 pub use links_export::node_to_share_link;
+pub(crate) use openvpn::{detect as is_openvpn_profile, parse_profile as parse_openvpn_profile};
 pub use parse::{ParsedGroup, ParsedSubscription, SourceFormat, parse_subscription};
 
 use std::collections::BTreeMap;

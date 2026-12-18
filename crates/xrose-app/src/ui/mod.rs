@@ -528,6 +528,16 @@ pub(crate) enum NodeView {
     OutboundGroups,
 }
 
+pub(crate) struct VpnAuthDialogState {
+    pub node_id: String,
+    pub node_name: String,
+    pub challenge_id: String,
+    pub username: Entity<InputState>,
+    pub password: Entity<InputState>,
+    pub secret: Entity<InputState>,
+    pub error: Option<String>,
+}
+
 pub struct AppView {
     scan_pending: bool,
     import_editor_epoch: u64,
@@ -535,6 +545,7 @@ pub struct AppView {
     traffic_ui: traffic_statistics::TrafficUi,
     mesh_form: mesh::MeshForm,
     pub(super) vpn_portal_modal: Option<(String, String)>,
+    pub(crate) vpn_auth_dialog: Option<VpnAuthDialogState>,
     forward_editor: Option<mesh::ForwardEditor>,
     mesh_sync_ui: mesh_sync::SyncUi,
     config_import_ui: config_import::ConfigImportUi,
@@ -742,10 +753,23 @@ impl AppView {
         .detach();
         let node_search = text_input(window, cx, "按名称或地址过滤节点…");
         let log_search = text_input(window, cx, "搜索日志…");
+        let connection_search = text_input(window, cx, "搜索域名、IP、端口、进程或规则…");
         let rule_name = text_input(window, cx, "规则名称");
         let rule_search = text_input(window, cx, "过滤规则…");
-        cx.subscribe(&rule_search, |_, _, event, cx| {
+        for input in [&node_search, &log_search, &rule_search] {
+            cx.subscribe(input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        cx.subscribe(&connection_search, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
+                let query = input.read(cx).value().trim().to_string();
+                if this.exact_process_filter.as_deref() != Some(query.as_str()) {
+                    this.exact_process_filter = None;
+                }
                 cx.notify();
             }
         })
@@ -892,6 +916,7 @@ impl AppView {
             traffic_ui,
             mesh_form: mesh::MeshForm::new(window, cx),
             vpn_portal_modal: None,
+            vpn_auth_dialog: None,
             forward_editor: None,
             mesh_sync_ui: mesh_sync::SyncUi::new(window, cx),
             config_import_ui: config_import::ConfigImportUi::default(),
@@ -994,7 +1019,7 @@ impl AppView {
             update_proxy_input,
             update_agent_input,
             trace_input,
-            connection_search: text_input(window, cx, "搜索域名、IP、端口、进程或规则…"),
+            connection_search,
             connections_tab: connections::ConnectionsTab::default(),
             connections_stats_scroll: ScrollHandle::new(),
             connections_tab_scroll: ScrollHandle::new(),
@@ -2252,7 +2277,7 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         #[cfg(target_os = "macos")]
-        qr::enable_drop(self.accepts_import(window, cx));
+        qr::enable_drop(self.accepts_drop(window, cx));
         // GPUI replays paint and mouse listeners from cached views, but native
         // caption hitboxes and the active accessibility tree are built per frame.
         let chrome = |view: &Entity<WindowRegion>, style| {

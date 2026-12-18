@@ -29,7 +29,17 @@ pub(crate) fn compile(node: &Node) -> Result<Value> {
         value["data_ciphers"] = json!(options.data_ciphers);
         value["data_ciphers_fallback"] = json!(options.fallback_cipher);
         value["auth"] = json!(options.auth_digest);
-        value["auth_retry"] = json!("nointeract");
+        value["auth_retry"] = json!(if options.interactive_auth {
+            "interact"
+        } else {
+            "nointeract"
+        });
+        if !options.static_challenge.is_empty() {
+            value["static_challenge"] = json!(options.static_challenge);
+            if options.static_challenge_echo {
+                value["static_challenge_echo"] = json!(true);
+            }
+        }
         value["compression"] = json!(options.compression);
         value["compression_lzo"] = json!(options.compression_lzo);
         value["allow_compression"] = json!(options.allow_compression);
@@ -80,9 +90,13 @@ pub(crate) fn compile(node: &Node) -> Result<Value> {
             .openconnect
             .as_ref()
             .is_some_and(|o| !o.cookie.is_empty());
-        if cert.certificate_pem.is_empty() && !cookie {
+        let interactive_openvpn = cred
+            .openvpn
+            .as_ref()
+            .is_some_and(|o| o.interactive_auth || !o.static_challenge.is_empty());
+        if cert.certificate_pem.is_empty() && !cookie && !interactive_openvpn {
             return Err(Error::config(
-                "VPN 需要账号密码、客户端证书或已认证会话，请编辑节点补充凭据",
+                "VPN 需要账号密码、客户端证书或已认证会话，请编辑节点补充凭据，或为 OpenVPN 开启交互式认证",
             ));
         }
     }
@@ -201,6 +215,8 @@ pub(crate) fn parse(value: &Value) -> Result<Node> {
                 "cipher",
                 "auth",
                 "auth_retry",
+                "static_challenge",
+                "static_challenge_echo",
                 "compression",
                 "compression_lzo",
                 "allow_compression",
@@ -227,12 +243,10 @@ pub(crate) fn parse(value: &Value) -> Result<Node> {
         if !matches!(string(value, "mode").as_str(), "" | "tls") {
             return Err(Error::config("当前仅支持 OpenVPN TLS 客户端模式"));
         }
-        if !matches!(
-            string(value, "auth_retry").as_str(),
-            "" | "none" | "nointeract"
-        ) {
+        let auth_retry = string(value, "auth_retry");
+        if !matches!(auth_retry.as_str(), "" | "none" | "nointeract" | "interact") {
             return Err(Error::config(
-                "当前 OpenVPN 不支持交互认证，请使用账号密码或证书",
+                "OpenVPN auth_retry 仅支持 none / nointeract / interact",
             ));
         }
         node = Node::new(
@@ -266,6 +280,9 @@ pub(crate) fn parse(value: &Value) -> Result<Node> {
             } else {
                 seconds(value, "renegotiate_interval")?
             },
+            interactive_auth: auth_retry == "interact",
+            static_challenge: string(value, "static_challenge"),
+            static_challenge_echo: value["static_challenge_echo"].as_bool().unwrap_or(false),
         };
         options.validate()?;
         node.credentials.openvpn = Some(options);
@@ -438,9 +455,42 @@ mod tests {
             json!({"type":"openconnect","server":"vpn.example","tls":{"client_key_path":"/tmp/private"}}),
             json!({"type":"openconnect","server":"vpn.example","csd":{"wrapper_path":"/tmp/run"}}),
             json!({"type":"openvpn-client","server":"vpn.example","mode":"static_key"}),
-            json!({"type":"openvpn-client","server":"vpn.example","auth_retry":"interact"}),
+            json!({"type":"openvpn-client","server":"vpn.example","auth_retry":"unsupported"}),
         ] {
             assert!(parse(&source).is_err());
         }
+    }
+
+    #[test]
+    fn openvpn_interactive_auth_and_static_challenge_compile_without_static_credentials() {
+        let source = json!({
+            "type": "openvpn-client",
+            "tag": "office-sso",
+            "server": "vpn.example",
+            "server_port": 1194,
+            "network": "udp",
+            "auth_retry": "interact",
+            "static_challenge": "Enter OTP",
+            "static_challenge_echo": true,
+            "tls": {
+                "remote_certificate_tls": "server",
+                "certificate": "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----"
+            }
+        });
+        let node = parse(&source).unwrap();
+        let options = node.credentials.openvpn.as_ref().unwrap();
+        assert!(options.interactive_auth);
+        assert_eq!(options.static_challenge, "Enter OTP");
+        assert!(options.static_challenge_echo);
+
+        let compiled = compile(&node).unwrap();
+        assert_eq!(compiled["auth_retry"], "interact");
+        assert_eq!(compiled["static_challenge"], "Enter OTP");
+        assert_eq!(compiled["static_challenge_echo"], true);
+        assert!(compiled.get("username").is_none());
+        assert!(compiled.get("password").is_none());
+
+        let restored = parse(&compiled).unwrap();
+        assert_eq!(restored.credentials, node.credentials);
     }
 }

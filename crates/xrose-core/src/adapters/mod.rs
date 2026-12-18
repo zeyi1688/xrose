@@ -244,6 +244,9 @@ pub struct CompileContext {
     pub mesh: crate::mesh::coexist::CoexistencePlan,
     pub mesh_exit: Option<MeshExitRuntime>,
     pub(crate) mesh_transport: bool,
+    /// Optional local sing-box daemon gRPC API listener (`(port, bearer_secret)`)
+    /// used for live VPN status and interactive / SSO auth challenges.
+    pub(crate) vpn_api: Option<(u16, String)>,
     pub data_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub api_port: u16,
@@ -260,6 +263,7 @@ impl CompileContext {
             mesh: Default::default(),
             mesh_exit: None,
             mesh_transport: false,
+            vpn_api: None,
             data_dir,
             runtime_dir,
             api_port: settings.api_port,
@@ -287,6 +291,8 @@ pub struct CompiledConfig {
     /// Managed groups after removing nodes that this core could not compile.
     pub(crate) managed_groups: Vec<crate::model::OutboundGroup>,
     pub(crate) core_version: Option<semver::Version>,
+    /// Local sing-box gRPC API endpoint `(port, bearer_secret)` when VPN endpoints are compiled.
+    pub(crate) vpn_api: Option<(u16, String)>,
 }
 
 /// Selection after the adapter has removed unsupported nodes and repaired the default group.
@@ -325,6 +331,22 @@ pub struct CompiledInbound {
 impl CompiledConfig {
     pub fn to_pretty_string(&self) -> Result<String> {
         Ok(serde_json::to_string_pretty(&self.json)?)
+    }
+
+    /// Pretty-prints the compiled JSON for UI preview with ephemeral API secrets redacted.
+    pub fn to_redacted_pretty_string(&self) -> Result<String> {
+        let Some((_, secret)) = &self.vpn_api else {
+            return self.to_pretty_string();
+        };
+        let mut preview = self.json.clone();
+        if let Some(services) = preview.get_mut("services").and_then(Value::as_array_mut) {
+            for svc in services {
+                if svc.get("secret").and_then(Value::as_str) == Some(secret.as_str()) {
+                    svc["secret"] = Value::String("***".into());
+                }
+            }
+        }
+        Ok(serde_json::to_string_pretty(&preview)?)
     }
 
     pub fn http_port(&self) -> u16 {

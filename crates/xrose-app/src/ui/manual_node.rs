@@ -787,6 +787,25 @@ impl AppView {
                             cx.notify();
                         })),
                     ))
+                    .when(protocol == Protocol::Openvpn, |d| {
+                        d.child(dialog_control_row(
+                            &p,
+                            self.tr("交互式认证", "Interactive auth"),
+                            self.tr(
+                                "连接时在界面输入凭据、动态验证码或重试登录，无需保存密码；服务端推送的浏览器 SSO 登录默认可用。",
+                                "Prompt for credentials, OTP, or retries on connect without saving passwords. Server-pushed browser SSO works automatically.",
+                            ),
+                            toggle(
+                                "vpn-interactive-auth",
+                                self.tr("启用交互式认证", "Enable interactive auth"),
+                                form.vpn.interactive_auth,
+                            )
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.manual_form.vpn.interactive_auth = *checked;
+                                cx.notify();
+                            })),
+                        ))
+                    })
                     .child(dialog_field(
                         &p,
                         self.tr("服务器证书名称（可选）", "Server cert name (optional)"),

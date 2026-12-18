@@ -1,5 +1,5 @@
 //! Unified configuration importer for Xrose JSON backups, Clash/Mihomo YAML,
-//! sing-box JSON, and Xray JSON.
+//! sing-box JSON, Xray JSON, and OpenVPN (.ovpn) profiles.
 //!
 //! Parsed data stays in memory until the user confirms the selected sections
 //! and conflict strategy (`merge` or `replace`).
@@ -34,6 +34,7 @@ pub enum ConfigFormat {
     ClashYaml,
     SingBoxJson,
     XrayJson,
+    OpenVpn,
 }
 
 impl ConfigFormat {
@@ -43,6 +44,7 @@ impl ConfigFormat {
             Self::ClashYaml => "Clash / Mihomo YAML",
             Self::SingBoxJson => "sing-box JSON",
             Self::XrayJson => "Xray JSON",
+            Self::OpenVpn => "OpenVPN 配置",
         }
     }
 
@@ -52,6 +54,7 @@ impl ConfigFormat {
             Self::ClashYaml => "Clash / Mihomo YAML",
             Self::SingBoxJson => "sing-box JSON",
             Self::XrayJson => "Xray JSON",
+            Self::OpenVpn => "OpenVPN profile",
         }
     }
 
@@ -61,6 +64,7 @@ impl ConfigFormat {
             Self::ClashYaml => "Clash 导入规则",
             Self::SingBoxJson => "sing-box 导入规则",
             Self::XrayJson => "Xray 导入规则",
+            Self::OpenVpn => "OpenVPN 导入规则",
         }
     }
 }
@@ -460,14 +464,15 @@ pub fn prepare(text: &str, source_name: Option<String>) -> Result<PreparedConfig
         })?;
         parse_json_config(&value)?
     } else {
-        let root: serde_yaml::Value = serde_yaml::from_str(trimmed)
-            .map_err(|err| Error::config(format!("配置文件解析失败：{err}")))?;
-        if looks_like_clash_yaml(&root) {
-            clash::parse(&root)?
-        } else {
-            return Err(Error::config(
-                "无法识别配置文件格式，支持 Xrose 备份 JSON、Clash / Mihomo YAML、sing-box JSON 与 Xray JSON",
-            ));
+        match serde_yaml::from_str::<serde_yaml::Value>(trimmed) {
+            Ok(root) if looks_like_clash_yaml(&root) => clash::parse(&root)?,
+            _ if crate::subscription::is_openvpn_profile(trimmed) => parse_openvpn_config(trimmed)?,
+            Ok(_) => {
+                return Err(Error::config(
+                    "无法识别配置文件格式，支持 Xrose 备份 JSON、Clash / Mihomo YAML、sing-box JSON、Xray JSON 与 OpenVPN (.ovpn)",
+                ));
+            }
+            Err(err) => return Err(Error::config(format!("配置文件解析失败：{err}"))),
         }
     };
 
@@ -486,6 +491,22 @@ pub fn prepare(text: &str, source_name: Option<String>) -> Result<PreparedConfig
         prepared.selected_profile = 0;
     }
     Ok(prepared)
+}
+
+fn parse_openvpn_config(text: &str) -> Result<ParsedConfig> {
+    let parsed = crate::subscription::parse_openvpn_profile(text)?;
+    Ok(ParsedConfig {
+        format: ConfigFormat::OpenVpn,
+        exported_at: None,
+        profiles: vec![ParsedProfile {
+            name: "默认".into(),
+            nodes: parsed.nodes,
+            warnings: parsed.warnings,
+            ..Default::default()
+        }],
+        subscriptions: Vec::new(),
+        warnings: Vec::new(),
+    })
 }
 
 fn parse_json_config(value: &JsonValue) -> Result<ParsedConfig> {
@@ -1720,5 +1741,57 @@ hosts:
             &node.transport,
             crate::model::Transport::WebSocket { path, max_early_data: Some(2048), .. } if path == "/ws"
         ));
+    }
+
+    #[test]
+    fn openvpn_profile_prepares_and_merges_into_model() {
+        let ovpn = "\
+client
+dev tun
+proto udp
+remote vpn.example 1194
+nobind
+comp-lzo
+auth-user-pass
+auth SHA512
+cipher AES-256-CBC
+ignore-unknown-option block-outside-dns
+block-outside-dns
+reneg-sec 0
+<ca>
+-----BEGIN CERTIFICATE-----
+ZmFrZQ==
+-----END CERTIFICATE-----
+</ca>
+<tls-crypt>
+-----BEGIN OpenVPN Static key V1-----
+00112233445566778899aabbccddeeff
+-----END OpenVPN Static key V1-----
+</tls-crypt>
+";
+        let prepared = prepare(ovpn, Some("office.ovpn".into())).unwrap();
+        let summary = prepared.summary();
+        assert_eq!(summary.format, ConfigFormat::OpenVpn);
+        assert_eq!(summary.counts.nodes, 1);
+        assert_eq!(summary.available_sections, vec![ImportSection::Nodes]);
+        assert!(summary.warnings.iter().any(|w| w.contains("补充凭据")));
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("block-outside-dns"))
+        );
+
+        let mut model = AppModel::default();
+        let mut subs = Vec::new();
+        let result = prepared
+            .apply(&mut model, &mut subs, &ImportOptions::default())
+            .unwrap();
+        assert_eq!(result.format, ConfigFormat::OpenVpn);
+        assert_eq!(result.nodes_added, 1);
+        assert_eq!(model.nodes.len(), 1);
+        assert_eq!(model.nodes[0].protocol, Protocol::Openvpn);
+        assert_eq!(model.nodes[0].server, "vpn.example");
+        assert_eq!(model.nodes[0].port, 1194);
     }
 }

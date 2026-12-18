@@ -51,6 +51,9 @@ pub struct OpenVpnOptions {
     pub keepalive_interval: u32,
     pub keepalive_timeout: u32,
     pub renegotiate_seconds: Option<u32>,
+    pub interactive_auth: bool,
+    pub static_challenge: String,
+    pub static_challenge_echo: bool,
 }
 
 impl Default for OpenVpnOptions {
@@ -74,6 +77,9 @@ impl Default for OpenVpnOptions {
             keepalive_interval: 0,
             keepalive_timeout: 0,
             renegotiate_seconds: None,
+            interactive_auth: false,
+            static_challenge: String::new(),
+            static_challenge_echo: false,
         }
     }
 }

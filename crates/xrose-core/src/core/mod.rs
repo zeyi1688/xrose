@@ -402,6 +402,7 @@ impl CoreManager {
             self.paths.runtime_dir.clone(),
         );
         ctx.core_version = detected_version;
+        ctx.vpn_api = allocate_vpn_api(model, core, ctx.core_version.as_ref())?;
         ctx.mesh = self.mesh.lock().clone();
         ctx.mesh_exit = self.mesh_exit.lock().clone();
         let bridge = self.exit_bridge.lock().clone();
@@ -751,6 +752,17 @@ impl CoreManager {
         self.applied.lock().as_ref().map(|a| a.model.clone())
     }
 
+    pub(crate) fn vpn_api_endpoint(&self) -> Option<(u16, String)> {
+        if !self.state().phase.is_alive() {
+            return None;
+        }
+        let guard = self.applied.lock();
+        let applied = guard.as_ref()?;
+        (applied.core == CoreKind::SingBox)
+            .then(|| applied.compiled.vpn_api.clone())
+            .flatten()
+    }
+
     /// Recheck the running session under the same lock as stop, start and mesh updates.
     pub(crate) async fn switch_managed_node(
         &self,
@@ -797,6 +809,7 @@ impl CoreManager {
         ctx.mesh = plan.clone();
         ctx.mesh_exit = self.mesh_exit.lock().clone();
         ctx.core_version = old.compiled.core_version.clone();
+        ctx.vpn_api = allocate_vpn_api(&model, old.core, ctx.core_version.as_ref())?;
         let bridge = self.exit_bridge.lock().clone();
         let compiled = if let Some(bridge) = bridge {
             adapters::compile_exit_gateway(
@@ -972,6 +985,33 @@ impl CoreManager {
         let report = result?;
         Ok((compiled, report))
     }
+}
+
+fn allocate_vpn_api(
+    model: &AppModel,
+    core: CoreKind,
+    version: Option<&semver::Version>,
+) -> Result<Option<(u16, String)>> {
+    if model.work_mode != crate::model::WorkMode::Proxy
+        || core != CoreKind::SingBox
+        || !model.nodes.iter().any(|n| n.enabled && n.protocol.is_vpn())
+        || !version.is_some_and(|v| *v >= semver::Version::new(1, 14, 0))
+    {
+        return Ok(None);
+    }
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .map_err(|_| Error::other("无法分配本地 VPN 控制端口"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|_| Error::other("无法获取本地 VPN 控制端口"))?
+        .port();
+    drop(listener);
+    let secret = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    Ok(Some((port, secret)))
 }
 
 fn startup_ready(phase: ProcessPhase, ready: bool, expired: bool) -> Result<bool> {

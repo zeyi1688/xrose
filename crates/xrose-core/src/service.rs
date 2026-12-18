@@ -26,6 +26,7 @@ mod traffic_statistics;
 mod tray;
 pub use tray::{TrayIndicator, TrayStatus};
 mod update_check;
+mod vpn_auth;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -342,6 +343,7 @@ pub struct SharedImport {
     pub subscriptions: usize,
     pub duplicates: usize,
     pub unreadable: bool,
+    pub warnings: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -450,7 +452,10 @@ pub struct RuntimeView {
     pub connections: Arc<Vec<ClashConnection>>,
     #[serde(default)]
     pub live_traffic: Arc<crate::flow::LiveTraffic>,
+    #[serde(default)]
     pub proxies: BTreeMap<String, ClashProxy>,
+    #[serde(default)]
+    pub vpn_endpoints: BTreeMap<String, crate::runtime::VpnEndpointRuntime>,
     pub up_total: u64,
     pub down_total: u64,
     pub up_speed: u64,
@@ -699,6 +704,8 @@ struct Inner {
         crate::flow::FlowRateTracker,
     )>,
     proxies: RwLock<Arc<BTreeMap<String, ClashProxy>>>,
+    vpn_endpoints: RwLock<BTreeMap<String, crate::runtime::VpnEndpointRuntime>>,
+    vpn_monitor: Mutex<vpn_auth::VpnMonitorState>,
     latency: RwLock<BTreeMap<String, LatencyEntry>>,
     health: Mutex<crate::runtime::health::HealthEngine>,
     health_views: RwLock<Arc<BTreeMap<String, crate::runtime::health::NodeHealthView>>>,
@@ -888,6 +895,8 @@ impl AppService {
             connections: Default::default(),
             rate_tracker: Default::default(),
             proxies: Default::default(),
+            vpn_endpoints: Default::default(),
+            vpn_monitor: Default::default(),
             latency: RwLock::new(latency),
             health: Mutex::new(health_engine),
             health_views: RwLock::new(initial_health_views),
@@ -1193,6 +1202,16 @@ impl AppService {
             let state = self.inner.connections.read();
             (state.rows.clone(), state.live.clone())
         };
+        let vpn_endpoints = {
+            let map = self.inner.vpn_endpoints.read();
+            if settings.privacy_mode {
+                map.iter()
+                    .map(|(k, v)| (k.clone(), v.masked_for_privacy()))
+                    .collect()
+            } else {
+                map.clone()
+            }
+        };
         let runtime = RuntimeView {
             running_proxy_node: self.running_proxy_node(process.phase),
             managed_nodes: if process.phase.is_alive() {
@@ -1203,6 +1222,7 @@ impl AppService {
             connections,
             live_traffic,
             proxies: self.inner.proxies.read().as_ref().clone(),
+            vpn_endpoints,
             up_total,
             down_total,
             up_speed,
@@ -3235,8 +3255,16 @@ impl AppService {
         }
         if !nodes.trim().is_empty() {
             let parsed = parse_subscription(&nodes);
-            result.unreadable = parsed.is_empty() || !parsed.warnings.is_empty();
-            if !parsed.is_empty() {
+            if parsed.is_empty() {
+                if parsed.format != crate::subscription::SourceFormat::Unknown
+                    && !parsed.warnings.is_empty()
+                {
+                    result.errors.extend(parsed.warnings);
+                } else {
+                    result.unreadable = true;
+                }
+            } else {
+                result.warnings.extend(parsed.warnings.iter().cloned());
                 match self.merge_parsed(PASTED_SOURCE, &parsed, false) {
                     Ok(outcome) => {
                         result.nodes = outcome.added;
@@ -3251,7 +3279,7 @@ impl AppService {
         result
     }
 
-    /// Imports share links / Clash YAML / SIP008 / sing-box JSON pasted by the user.
+    /// Imports share links / Clash YAML / SIP008 / sing-box JSON / OpenVPN (.ovpn) pasted by the user.
     pub fn import_content(&self, content: &str) -> usize {
         let parsed = parse_subscription(content);
         if parsed.is_empty() {
@@ -4607,6 +4635,7 @@ impl AppService {
             self.inner.traffic.lock().reset();
             self.inner.connections.write().clear();
             *self.inner.proxies.write() = Default::default();
+            self.sync_vpn_monitor();
             self.finish_config_apply(&model, &settings);
             self.update_mode_system_proxy()
                 .await
@@ -4639,6 +4668,7 @@ impl AppService {
                     service.inner.traffic.lock().reset();
                     service.inner.connections.write().clear();
                     *service.inner.proxies.write() = Default::default();
+                    service.sync_vpn_monitor();
                     (true, None)
                 }
                 Err(err) => {
@@ -4991,6 +5021,7 @@ impl AppService {
                         service.inner.traffic.lock().reset();
                         service.inner.connections.write().clear();
                         *service.inner.proxies.write() = Default::default();
+                        service.sync_vpn_monitor();
                         service.finish_config_apply(&model, &settings);
                         if let Err(error) = service.update_mode_system_proxy().await {
                             service.notify(ToastLevel::Error, error.to_string());
@@ -5072,7 +5103,7 @@ impl AppService {
         *self.inner.compiled_json.write() = Some(
             outcome
                 .compiled
-                .to_pretty_string()
+                .to_redacted_pretty_string()
                 .unwrap_or_else(|_| outcome.compiled.json.to_string()),
         );
         for warning in &outcome.compiled.warnings {
@@ -6503,6 +6534,9 @@ impl AppService {
             rules.url_with_token(&prefs.tailremote_url);
         }
         rules.secret(&self.inner.settings.read().lan_account.password);
+        if let Some((_, secret)) = self.inner.core.vpn_api_endpoint() {
+            rules.secret(&secret);
+        }
         let paths = &self.inner.paths;
         rules.path(&paths.data_dir, "$XROSE_HOME");
         rules.path(&paths.config_dir, "$XROSE_HOME/config");
@@ -7256,9 +7290,10 @@ impl AppService {
             return Err(error);
         }
         if let Some(compiled) = self.inner.core.last_compiled() {
-            *self.inner.compiled_json.write() = compiled.to_pretty_string().ok();
+            *self.inner.compiled_json.write() = compiled.to_redacted_pretty_string().ok();
             *self.inner.compiled.write() = Some(compiled);
         }
+        self.sync_vpn_monitor();
         if let Some(pac) = self.inner.pac.lock().as_ref() {
             pac.update_mesh(&plan);
         }
@@ -7421,6 +7456,7 @@ impl AppService {
                 }
                 last_phase = state.phase;
                 last_pid = state.pid;
+                service.sync_vpn_monitor();
                 if !state.phase.is_alive() {
                     service.update_connections(None, Vec::new());
                     service.flush_traffic_statistics().await;
@@ -7496,6 +7532,8 @@ impl AppService {
 
     fn shutdown_inner(&self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
+        self.inner.vpn_monitor.lock().stop();
+        self.inner.vpn_endpoints.write().clear();
         self.inner.mcp.stop_owner();
         self.inner.tailremote_bridges.clear_all();
         self.inner.mesh_reconnect.lock().close();
@@ -7779,6 +7817,7 @@ fn split_shared_content(content: &str) -> (Vec<&str>, std::borrow::Cow<'_, str>)
     if urls.is_empty()
         || content.trim_start().starts_with(['{', '['])
         || content.contains("proxies:")
+        || crate::subscription::is_openvpn_profile(content)
     {
         return (Vec::new(), content.into());
     }
@@ -8078,6 +8117,56 @@ mod tests {
         assert_eq!(snapshot.subscriptions.len(), 1);
         assert_eq!(snapshot.model.nodes.len(), 1);
         assert_eq!(snapshot.model.nodes[0].name, "Fixture");
+    }
+
+    #[test]
+    fn direct_import_handles_openvpn_warnings_and_structured_errors_without_false_unreadable() {
+        let (service, _dir) = service();
+        let ovpn = "\
+client
+dev tun
+proto udp
+remote vpn.example 1194
+nobind
+persist-key
+auth-user-pass
+ignore-unknown-option block-outside-dns
+block-outside-dns
+<ca>
+-----BEGIN CERTIFICATE-----
+ZmFrZQ==
+-----END CERTIFICATE-----
+</ca>
+";
+        let report = service.import_shared_content(ovpn);
+        assert_eq!(report.nodes, 1);
+        assert!(!report.unreadable);
+        assert!(report.errors.is_empty());
+        assert!(report.warnings.iter().any(|w| w.contains("补充凭据")));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("block-outside-dns"))
+        );
+
+        let tap_report =
+            service.import_shared_content("client\ndev tap\nremote vpn.example 1194\n");
+        assert_eq!(tap_report.nodes, 0);
+        assert!(!tap_report.unreadable);
+        assert!(tap_report.errors.iter().any(|e| e.contains("TAP")));
+
+        let partial =
+            service.import_shared_content("socks://partial.example:1080#Partial\nnot-a-valid-link");
+        assert_eq!(partial.nodes, 1);
+        assert!(!partial.unreadable);
+        assert!(partial.errors.is_empty());
+        assert!(partial.warnings.iter().any(|w| w.contains("无法解析")));
+
+        let unknown = service.import_shared_content("not a link or config");
+        assert_eq!(unknown.nodes, 0);
+        assert!(unknown.unreadable);
+        assert!(unknown.errors.is_empty());
     }
 
     #[test]

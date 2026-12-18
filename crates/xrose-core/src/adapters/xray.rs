@@ -616,6 +616,7 @@ impl CoreAdapter for XrayAdapter {
             default_proxy: super::CompiledProxySelection::from_model(model, CoreKind::Xray),
             managed_groups: model.managed_route_groups(),
             core_version: ctx.core_version.clone(),
+            vpn_api: None,
             rule_sets: model.routing.rule_sets.clone(),
             default_outbound,
         })

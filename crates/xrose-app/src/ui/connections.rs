@@ -654,7 +654,7 @@ impl AppView {
         let search_input = div()
             .flex_1()
             .min_w(px(180.))
-            .child(Input::new(&self.connection_search));
+            .child(Input::new(&self.connection_search).cleanable(true));
 
         let record_button = || {
             Button::new("record-connections")

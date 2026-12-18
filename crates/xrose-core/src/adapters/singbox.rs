@@ -511,7 +511,10 @@ impl CoreAdapter for SingBoxAdapter {
                 },
             ));
         }
-        if model.nodes.iter().any(|n| n.enabled && n.protocol.is_vpn()) {
+        if !direct
+            && ctx.core_version.is_none()
+            && model.nodes.iter().any(|n| n.enabled && n.protocol.is_vpn())
+        {
             warnings.push("OpenVPN / OpenConnect 需要 sing-box 1.14.0 或更新版本".into());
         }
         if ctx.core_version.is_none()
@@ -852,6 +855,22 @@ impl CoreAdapter for SingBoxAdapter {
         if !endpoints.is_empty() {
             root.insert("endpoints".into(), json!(endpoints));
         }
+        let has_vpn_endpoint = endpoints
+            .iter()
+            .any(|ep| matches!(ep["type"].as_str(), Some("openvpn-client" | "openconnect")));
+        let vpn_api = has_vpn_endpoint.then(|| ctx.vpn_api.clone()).flatten();
+        if let Some((port, ref secret)) = vpn_api {
+            root.insert(
+                "services".into(),
+                json!([{
+                    "type": "api",
+                    "listen": "127.0.0.1",
+                    "listen_port": port,
+                    "secret": secret,
+                    "dashboard": false
+                }]),
+            );
+        }
         root.insert("route".into(), route);
         root.insert(
             "experimental".into(),
@@ -875,6 +894,7 @@ impl CoreAdapter for SingBoxAdapter {
             default_proxy: super::CompiledProxySelection::from_model(model, CoreKind::SingBox),
             managed_groups: model.managed_route_groups(),
             core_version: ctx.core_version.clone(),
+            vpn_api,
             rule_sets: model.routing.rule_sets.clone(),
             default_outbound: final_tag,
         })
@@ -3159,6 +3179,26 @@ mod tests {
                 .unwrap()
                 .contains(&vpn.outbound_tag())
         );
+
+        // sing-box 1.14.x emits no 1.14 version warning and wires the local VPN API service.
+        assert!(compiled.warnings.iter().any(|s| s.contains("1.14.0")));
+        ctx.core_version = Some(semver::Version::new(1, 14, 10));
+        ctx.vpn_api = Some((19123, "fixture-vpn-api-secret".into()));
+        let modern = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert!(
+            !modern.warnings.iter().any(|s| s.contains("1.14.0")),
+            "unexpected 1.14 warning on sing-box 1.14.10: {:?}",
+            modern.warnings
+        );
+        assert_eq!(modern.json["services"][0]["type"], "api");
+        assert_eq!(modern.json["services"][0]["listen_port"], 19123);
+        assert_eq!(
+            modern.vpn_api,
+            Some((19123, "fixture-vpn-api-secret".into()))
+        );
+        let redacted = modern.to_redacted_pretty_string().unwrap();
+        assert!(!redacted.contains("fixture-vpn-api-secret"));
+        assert!(redacted.contains("\"secret\": \"***\""));
     }
 
     #[test]

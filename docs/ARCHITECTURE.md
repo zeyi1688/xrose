@@ -51,7 +51,7 @@
 | AnyTLS / TUIC | 不支持 | 原生（AnyTLS 需 1.12+） | AnyTLS 含空闲会话参数；Xray 跳过并警告 |
 | ShadowTLS v3 / NaiveProxy / SSH / Tor / Tailscale | 不支持 | 原生（ShadowTLS / NaiveProxy 按 1.14–1.15+ 支持） | Xray 跳过并写入降级警告；Tailscale 节点作为普通出站编译 |
 | 传输与 TLS 扩展 | XHTTP、HTTPUpgrade、mKCP、Finalmask、VLESS Encryption、26.9.9+ 明文防护 | TLS 分片、ECH、Mux、WS Early Data、UOT | 自动按内核能力映射与校验，不兼容字段生成中文警告 |
-| OpenVPN / OpenConnect | 不支持 | 1.14+ endpoint | 支持 TLS/UDP/TCP、账号密码、PEM 证书、控制通道密钥、多种 OpenConnect 协议与分域 DNS；旧内核跳过并修复组引用 |
+| OpenVPN / OpenConnect | 不支持 | 1.14+ endpoint | 支持 TLS/UDP/TCP、账号密码、PEM 证书、控制通道密钥、OpenVPN SSO / 交互式认证、多种 OpenConnect 协议与分域 DNS；旧内核跳过并修复组引用 |
 | WireGuard | 用户态出站 | endpoint | 单对端、密钥、地址、允许网段、MTU、reserved；不创建系统 WireGuard 网卡 |
 | 代理链（多跳组合） | 克隆跳点 + `streamSettings.sockopt.dialerProxy` | 克隆跳点 + `detour` | 首跳支持单节点、组网网关或出站组，后续跳点为单节点。使用 UDP 的跳点要求前一跳能向其服务器端口转发 UDP。编译和探测均排除与后续跳点重复或无法转发所需 UDP 的入口组成员。Xray 的原生自动组前置降级为可用成员并提示。支持端到端 HTTP、吞吐与可达性检测 |
 | 自定义规则分组 | 按组展开 | 按组展开 | 启用组按顺序先于未分组/预设规则；本地预览共用 `effective_rules()`；PAC 从启用规则收集直连条件 |
@@ -79,7 +79,7 @@
 ### 协议与 TUN 适配说明
 
 - **AnyTLS / ShadowTLS / NaiveProxy / WireGuard**：AnyTLS、ShadowTLS v3、NaiveProxy、SSH 与 Tor 字段依据 sing-box 1.12–1.15 文档生成与降级；WireGuard 依据 [sing-box endpoint](https://sing-box.sagernet.org/configuration/endpoint/wireguard/) 与 [Xray 出站文档](https://xtls.github.io/en/config/outbounds/wireguard.html)，`Credentials.wireguard` 随配置加密保存，`NodeDraft` 统一校验密钥长度与地址格式。
-- **OpenVPN / OpenConnect**：依据 sing-box 1.14.9 类型定义（[OpenVPN](https://sing-box.sagernet.org/configuration/endpoint/openvpn-client/)、[OpenConnect](https://sing-box.sagernet.org/configuration/endpoint/openconnect/)）生成用户态 endpoint，通用 TLS / v2ray 传输层不叠加到 VPN。导入器不执行 `.ovpn` 指令或读取本地外部文件。启动时传入实际内核版本，低于 1.14 时跳过 VPN 节点并在纯 VPN 无法编译时提示升级。
+- **OpenVPN / OpenConnect**：依据 sing-box 1.14+ 类型定义（[OpenVPN](https://sing-box.sagernet.org/configuration/endpoint/openvpn-client/)、[OpenConnect](https://sing-box.sagernet.org/configuration/endpoint/openconnect/)）生成用户态 endpoint，通用 TLS / v2ray 传输层不叠加到 VPN。启用 VPN 节点时通过本地认证 gRPC API（`runtime/vpn_api.rs`、`service/vpn_auth.rs`）订阅 OpenVPN 实时状态，支持浏览器 SSO（`WEB_AUTH` / `OPEN_URL`）、交互式凭据与静态/动态验证码质询。导入器不执行 `.ovpn` 指令或读取本地外部文件。启动时传入实际内核版本，低于 1.14 时跳过 VPN 节点并在纯 VPN 无法编译时提示升级。
 - **Xray TUN 与原生扩展**：依据 [Xray TUN 文档](https://xtls.github.io/en/config/inbounds/tun.html) 与 [v26.6.27 定义](https://github.com/XTLS/Xray-core/blob/v26.6.27/infra/conf/tun.go)，通过 CIDR 差集排除用户与组网网段（含回环 MagicDNS 解析器地址），DNS 劫持规则先于 LAN 绕过并将系统解析器替换为显式上游以防回环；原生 Hysteria2、HTTPUpgrade、XHTTP、mKCP、Finalmask 与 26.9.9+ VLESS Encryption/明文防护按能力与版本生成并校验；Linux/macOS 不自动接管系统 DNS，Windows 配置 TUN 接口 DNS。
 
 ## 4. 出站组、节点切换与测速
@@ -98,7 +98,7 @@
 - **规则编译**：`RoutingConfig.rule_groups` 保存自定义分组；启用分组按顺序优先于未分组与预设规则展开，内核编译、本地路由预览（`effective_rules()`）与 PAC 直连收集共用同一规则顺序。局域网与中国大陆 IP 直连仅由可见规则管理，适配器不再生成独立的优先直连规则。所有模板默认启用局域网 IP 和局域网域名直连两条规则，分别匹配地址与域名；GFWList 与指定应用模板未命中时直连，绕过大陆与全局代理模板未命中时代理，自定义模板保留当前默认动作。
 - **规则集更新**：sing-box 启动只准备当前路由和 DNS 实际引用的文件。路由页的批量更新还包括其他内置路由模板、已保存但未启用的规则和 DNS 引用，按标签去重并优先采用配置的镜像。默认上游、MetaCubeX、jsDelivr 及自定义地址模板按配置档保存，供列表、编译与下载共用；显式指定的独立地址保留。列表从本地缓存恢复最后更新时间；条件请求按下载 URL 区分，切源后首次更新重新获取内容，失败与 HTTP 304 保留上一次写入时间。
 - **路由交换**（`route/transfer.rs`）：定义独立于数据库版本的 `xrose-routing` v1 JSON（包含 `rules`、`rule_groups`、`rule_sets` 与用于跨配置解析出站组的 `outbound_names`），不含节点、订阅或运行状态。同标签且同定义的规则集直接复用，定义冲突则拒绝整批导入；规则集来源限制为无凭据与无查询参数的 HTTP(S) URL。
-- **配置导入**（`config_import`、`service/config_import.rs`）：统一识别 Xrose 备份 JSON（含旧版备份迁移与多配置档选择）、Clash / Mihomo YAML（节点、策略组嵌套展开、规则、兼容规则集、DNS 与 HTTP `proxy-providers`）、sing-box JSON（1.12+ typed DNS 与旧格式回退、出站组、规则与远程规则集）及 Xray JSON（出站、`balancers`、规则与 DNS），并支持 JSONC 注释。解析结果仅暂存内存供预览，确认后按所选模块与合并／覆盖策略在单次加密 SQLite 事务内提交；本地文件规则集与不安全来源被跳过并汇总提示，覆盖节点时保留本机组网出口网关并修复悬空引用。
+- **配置导入**（`config_import`、`service/config_import.rs`）：统一识别 Xrose 备份 JSON（含旧版备份迁移与多配置档选择）、Clash / Mihomo YAML（节点、策略组嵌套展开、规则、兼容规则集、DNS 与 HTTP `proxy-providers`）、sing-box JSON（1.12+ typed DNS 与旧格式回退、出站组、规则与远程规则集）、Xray JSON（出站、`balancers`、规则与 DNS）与 OpenVPN（`.ovpn`），并支持 JSONC 注释。解析结果仅暂存内存供预览，确认后按所选模块与合并／覆盖策略在单次加密 SQLite 事务内提交；本地文件规则集与不安全来源被跳过并汇总提示，覆盖节点时保留本机组网出口网关并修复悬空引用。
 - **SwitchyOmega / AutoProxy 转换**（`route/transfer/omega.rs`）：按 [SwitchyOmega 解析顺序](https://github.com/FelisCatus/SwitchyOmega/blob/master/omega-pac/src/rule_list.coffee) 转换为统一意图模型并生成预览摘要，不支持的浏览器专有条件记入跳过提示。后台解析结果仅存内存，用户确认后验证预览 ID 与引用完整性再事务提交。
 
 ## 6. 异地组网架构
@@ -120,7 +120,7 @@
 ### 订阅抓取与合并
 
 1. `fetch_subscription`：发送条件请求（`ETag` / `If-Modified-Since`）并解析 `subscription-userinfo`。
-2. `parse_subscription`：自动识别 Base64、分享链接、Clash YAML、SIP008 与 sing-box JSON。
+2. `parse_subscription`：自动识别 Base64、分享链接、Clash YAML、SIP008、sing-box JSON 与 OpenVPN（`.ovpn`）。
 3. **合并与去重**：按订阅 ID 替换旧节点（保留其他订阅），按指纹去重；Clash `proxy-groups` 按名称合并，新节点加入默认出站组。更换订阅 URL 会清理旧缓存验证信息，跨来源更换清除自定义请求头。
 4. **更新代理策略**：订阅更新与资源下载各有独立开关。启用时优先使用设置中的 SOCKS5 前置代理，由代理解析目标域名。前置代理留空时使用运行中内核的 HTTP 或混合入站。关闭时请求直接连接。两类请求均支持自定义 User-Agent。
 
