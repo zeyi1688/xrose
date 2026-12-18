@@ -99,6 +99,11 @@ fn portable_mesh(p: &MeshProfile) -> MeshProfile {
             },
             ..p.easytier.clone()
         },
+        tailscale: super::super::TailscaleOptions {
+            advertise_tags: p.tailscale.advertise_tags.clone(),
+            ssh_server: p.tailscale.ssh_server.clone(),
+            ..Default::default()
+        },
         network_secret: p.network_secret.clone(),
         peers: p.peers.clone(),
         remote_subnets: p.remote_subnets.clone(),
@@ -528,6 +533,13 @@ impl Bundle {
                         value.exit_routing = old.exit_routing;
                         value.port_forwards = old.port_forwards.clone();
                         value.service_forwards = old.service_forwards.clone();
+                        let synced_tags = value.tailscale.advertise_tags.clone();
+                        let synced_ssh = value.tailscale.ssh_server.clone();
+                        value.tailscale = super::super::TailscaleOptions {
+                            advertise_tags: synced_tags,
+                            ssh_server: synced_ssh,
+                            ..old.tailscale.clone()
+                        };
                         value.validate()?;
                         *old = value;
                     } else {
@@ -699,6 +711,95 @@ mod tests {
             !local[0].easytier.device.tcp_hole_punching
                 && !local[0].easytier.device.system_forwarding
         );
+    }
+
+    #[test]
+    fn syncing_tailscale_preferences_preserves_local_options_and_inbound() {
+        let local_taildrop = if cfg!(windows) {
+            r"C:\Temp\taildrop-local".to_owned()
+        } else {
+            "/var/tmp/taildrop-local".to_owned()
+        };
+        let sender_taildrop = if cfg!(windows) {
+            r"C:\Temp\taildrop-sender".to_owned()
+        } else {
+            "/var/tmp/taildrop-sender".to_owned()
+        };
+        let mut source = MeshProfile {
+            provider: crate::mesh::MeshProvider::Tailscale,
+            hostname: "xrose-demo-sender".into(),
+            control_url: "https://control.example.test".into(),
+            tailscale: crate::mesh::TailscaleOptions {
+                auth_key: crate::mesh::MeshSecret("tskey-auth-fixture-sender".into()),
+                ephemeral: true,
+                advertise_tags: vec!["tag:server".into()],
+                allow_inbound: true,
+                ssh_server: crate::mesh::TailscaleSshServerOptions {
+                    enabled: true,
+                    disable_pty: true,
+                    disable_sftp: false,
+                    disable_forwarding: true,
+                },
+                taildrop_directory: sender_taildrop,
+                listen_port: 41642,
+                control_proxy: crate::mesh::MeshSecret("socks5://127.0.0.1:1081".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let local = MeshProfile {
+            id: source.id.clone(),
+            name: source.name.clone(),
+            provider: crate::mesh::MeshProvider::Tailscale,
+            hostname: "custom-receiver".into(),
+            control_url: source.control_url.clone(),
+            tailscale: crate::mesh::TailscaleOptions {
+                auth_key: crate::mesh::MeshSecret("tskey-auth-fixture-local".into()),
+                ephemeral: false,
+                advertise_tags: vec!["tag:old".into()],
+                allow_inbound: true,
+                ssh_server: Default::default(),
+                taildrop_directory: local_taildrop.clone(),
+                listen_port: 41641,
+                control_proxy: crate::mesh::MeshSecret("socks5://127.0.0.1:1080".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        source.name = "fixture-ts".into();
+        let mut model = AppModel::default();
+        let bundle = Bundle::capture(&model, &[], &[source.clone()], &Category::ALL.into());
+        let Item::Network(shared) = &bundle.items[0] else {
+            panic!("expected a network")
+        };
+        assert_eq!(shared.tailscale.advertise_tags, vec!["tag:server"]);
+        assert_eq!(shared.tailscale.ssh_server, source.tailscale.ssh_server);
+        assert!(shared.tailscale.auth_key.0.is_empty());
+        assert!(shared.tailscale.control_proxy.0.is_empty());
+        assert!(!shared.tailscale.allow_inbound);
+        assert!(!shared.tailscale.ephemeral);
+        assert!(shared.tailscale.taildrop_directory.is_empty());
+        assert_eq!(shared.tailscale.listen_port, 0);
+
+        let mut local_list = vec![local];
+        bundle
+            .merge(
+                &[bundle.items[0].key()].into(),
+                &mut model,
+                &mut vec![],
+                &mut local_list,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        let merged = &local_list[0].tailscale;
+        assert_eq!(merged.advertise_tags, vec!["tag:server"]);
+        assert_eq!(merged.ssh_server, source.tailscale.ssh_server);
+        assert_eq!(merged.auth_key.0, "tskey-auth-fixture-local");
+        assert_eq!(merged.control_proxy.0, "socks5://127.0.0.1:1080");
+        assert_eq!(merged.taildrop_directory, local_taildrop);
+        assert_eq!(merged.listen_port, 41641);
+        assert!(merged.allow_inbound);
+        assert!(!merged.ephemeral);
     }
 
     #[test]
