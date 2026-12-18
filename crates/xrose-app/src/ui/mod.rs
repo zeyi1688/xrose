@@ -2131,6 +2131,76 @@ impl AppView {
             .unwrap_or(0);
         let down_color = p.data_down;
         let up_color = p.data_up;
+        // Zero traffic only paints the baseline, so there is nothing to scroll yet.
+        let live = peak > 0;
+        let plot = div()
+            .h(px(theme::TRAFFIC_HEIGHT))
+            .w_full()
+            .border_b_1()
+            .border_color(p.muted_fg.opacity(theme::DISABLED_OPACITY))
+            .child(
+                canvas(
+                    move |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        if peak == 0 {
+                            return;
+                        }
+                        let inset = px(theme::TRAFFIC_STROKE / 2.);
+                        let width = (bounds.size.width - inset * 2.).max(px(0.));
+                        let height = (bounds.size.height - inset * 2.).max(px(0.));
+                        for (upload, color) in [(false, down_color), (true, up_color)] {
+                            let mut path = PathBuilder::stroke(px(theme::TRAFFIC_STROKE));
+                            if upload {
+                                path = path.dash_array(&[
+                                    px(theme::TRAFFIC_DASH),
+                                    px(theme::TRAFFIC_DASH),
+                                ]);
+                            }
+                            let mut started = false;
+                            for sample in &samples {
+                                let value = if upload {
+                                    sample.up_speed
+                                } else {
+                                    sample.down_speed
+                                };
+                                let Some((x, y)) = traffic_position(sample.at_ms, value, now, peak)
+                                else {
+                                    continue;
+                                };
+                                let point = point(
+                                    bounds.left() + inset + width * x,
+                                    bounds.top() + inset + height * y,
+                                );
+                                if started {
+                                    path.line_to(point);
+                                } else {
+                                    path.move_to(point);
+                                    started = true;
+                                }
+                            }
+                            if started && let Ok(path) = path.build() {
+                                window.paint_path(path, color);
+                            }
+                        }
+                    },
+                )
+                .w_full()
+                .h_full(),
+            );
+        // Re-render every frame while samples are live so the time axis glides left
+        // continuously instead of jumping once per snapshot poll. The phase is unused:
+        // the horizontal positions are derived from the wall clock on each render.
+        // `with_animation` stops scheduling frames when the motion setting is off.
+        let plot = if live {
+            plot.with_animation(
+                "nodes-traffic-chart-scroll",
+                Animation::new(Duration::from_secs(1)).repeat(),
+                |plot, _| plot,
+            )
+            .into_any_element()
+        } else {
+            plot.into_any_element()
+        };
         div()
             .flex()
             .flex_col()
@@ -2161,61 +2231,7 @@ impl AppView {
                         xrose_core::util::format_speed(peak)
                     )),
             )
-            .child(
-                div()
-                    .h(px(theme::TRAFFIC_HEIGHT))
-                    .w_full()
-                    .border_b_1()
-                    .border_color(p.muted_fg.opacity(theme::DISABLED_OPACITY))
-                    .child(
-                        canvas(
-                            move |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                if peak == 0 {
-                                    return;
-                                }
-                                for (upload, color) in [(false, down_color), (true, up_color)] {
-                                    let mut path = PathBuilder::stroke(px(theme::TRAFFIC_STROKE));
-                                    if upload {
-                                        path = path.dash_array(&[
-                                            px(theme::TRAFFIC_DASH),
-                                            px(theme::TRAFFIC_DASH),
-                                        ]);
-                                    }
-                                    let inset = px(theme::TRAFFIC_STROKE / 2.);
-                                    let width = (bounds.size.width - inset * 2.).max(px(0.));
-                                    let height = (bounds.size.height - inset * 2.).max(px(0.));
-                                    for (index, sample) in samples.iter().enumerate() {
-                                        let value = if upload {
-                                            sample.up_speed
-                                        } else {
-                                            sample.down_speed
-                                        };
-                                        let Some((x, y)) =
-                                            traffic_position(sample.at_ms, value, now, peak)
-                                        else {
-                                            continue;
-                                        };
-                                        let point = point(
-                                            bounds.left() + inset + width * x,
-                                            bounds.top() + inset + height * y,
-                                        );
-                                        if index == 0 {
-                                            path.move_to(point);
-                                        } else {
-                                            path.line_to(point);
-                                        }
-                                    }
-                                    if let Ok(path) = path.build() {
-                                        window.paint_path(path, color);
-                                    }
-                                }
-                            },
-                        )
-                        .w_full()
-                        .h_full(),
-                    ),
-            )
+            .child(plot)
     }
 
     fn route_preset_label(&self, preset: RoutePreset) -> SharedString {
@@ -2384,6 +2400,16 @@ mod traffic_tests {
             super::traffic_position(1000, 200, 1000, 100),
             Some((1., 0.))
         );
+    }
+
+    #[test]
+    fn time_axis_advances_evenly_between_snapshots() {
+        let at = 50_000;
+        let (x0, y0) = super::traffic_position(at, 500, 100_000, 1000).unwrap();
+        let (x1, y1) = super::traffic_position(at, 500, 100_016, 1000).unwrap();
+        assert_eq!(y0, y1);
+        assert!(x1 < x0);
+        assert!((x0 - x1 - 16.0 / 60_000.0).abs() < 1e-6);
     }
 }
 
