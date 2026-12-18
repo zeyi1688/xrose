@@ -1053,6 +1053,7 @@ impl AppView {
             });
 
         let ephemeral_title = self.tr("临时节点", "Ephemeral node");
+        let allow_inbound_title = self.tr("允许入站", "Allow inbound");
         div()
             .flex()
             .flex_col()
@@ -1077,6 +1078,7 @@ impl AppView {
                             .label(self.tr("恢复高级设置默认值", "Reset advanced settings"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.mesh_form.tailscale = TailscaleSshServerOptions::default();
+                                this.mesh_form.ts_allow_inbound = true;
                                 this.mesh_form.ts_ephemeral = false;
                                 this.mesh_form.clear_auth_key = this.mesh_form.has_saved_auth_key;
                                 this.mesh_form.clear_control_proxy =
@@ -1136,6 +1138,21 @@ impl AppView {
             ))
             .child(
                 options_list()
+                    .child(dialog_control_row(
+                        p,
+                        allow_inbound_title.clone(),
+                        self.tr(
+                            "允许同网络设备访问本机在所有网卡上监听的服务；关闭时仅可访问「组网 → 本机」转发的服务。",
+                            "Allow tailnet peers to reach services listening on all local interfaces. When off, only services forwarded to this device are reachable.",
+                        ),
+                        Switch::new("ts-allow-inbound")
+                            .checked(self.mesh_form.ts_allow_inbound)
+                            .accessibility_label(allow_inbound_title)
+                            .on_change(cx.listener(|this, value, _, cx| {
+                                this.mesh_form.ts_allow_inbound = *value;
+                                cx.notify();
+                            })),
+                    ))
                     .child(ssh_option!(
                         enabled,
                         "启用 Tailscale SSH 服务端",

@@ -1,11 +1,12 @@
 //! Fixed authenticated SOCKS ingress for Tailscale's own endpoint traffic.
-//! Destinations select an explicit service rule, never an arbitrary host port.
+//! Explicit service rules take precedence; optional host inbound forwards to the
+//! dedicated mesh interface addresses so only wildcard-bound services are reachable.
 use super::{ForwardProtocol, MeshSecret, ServiceForward};
 use crate::{Error, Result};
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 use tokio::{
@@ -16,25 +17,57 @@ use tokio::{
 };
 use tokio_util::task::AbortOnDropHandle;
 
-type Rules = watch::Receiver<Vec<ServiceForward>>;
+/// Host-stack addresses of the dedicated mesh interface. Dialing them reaches only
+/// services bound to all interfaces, as with a kernel interface, and the services
+/// see a non-loopback source address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HostInbound {
+    pub v4: Ipv4Addr,
+    pub v6: Ipv6Addr,
+}
+impl HostInbound {
+    pub fn tailscale() -> Self {
+        Self {
+            v4: super::TAILSCALE_TUN_ADDRESS
+                .parse::<ipnet::Ipv4Net>()
+                .expect("valid constant")
+                .addr(),
+            v6: super::TAILSCALE_TUN_IPV6_ADDRESS
+                .parse::<ipnet::Ipv6Net>()
+                .expect("valid constant")
+                .addr(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct State {
+    rules: Vec<ServiceForward>,
+    host: Option<HostInbound>,
+}
+
+type Rules = watch::Receiver<State>;
 const LIMIT: usize = 128;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct Gateway {
     pub address: SocketAddr,
     pub password: MeshSecret,
-    rules: watch::Sender<Vec<ServiceForward>>,
+    rules: watch::Sender<State>,
     _task: AbortOnDropHandle<()>,
 }
 impl Gateway {
-    pub async fn start(rules: &[ServiceForward]) -> Result<Self> {
+    pub async fn start(rules: &[ServiceForward], host: Option<HostInbound>) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| Error::other("无法分配服务转发端口，请重试"))?;
         let address = listener.local_addr()?;
         let password = MeshSecret(uuid::Uuid::new_v4().simple().to_string());
         let secret = password.clone();
-        let (rules, receiver) = watch::channel(rules.to_vec());
+        let (rules, receiver) = watch::channel(State {
+            rules: rules.to_vec(),
+            host,
+        });
         let task = tokio::spawn(async move {
             let mut clients = JoinSet::new();
             loop {
@@ -59,10 +92,10 @@ impl Gateway {
     }
     pub fn apply(&self, rules: &[ServiceForward]) {
         self.rules.send_if_modified(|old| {
-            if old == rules {
+            if old.rules == rules {
                 return false;
             }
-            *old = rules.to_vec();
+            old.rules = rules.to_vec();
             true
         });
     }
@@ -79,15 +112,32 @@ fn target(
 ) -> Option<ServiceForward> {
     // sing-box maps only the endpoint's own addresses to these exact loopback IPs.
     if destination.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
-        && destination.ip() != IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        && destination.ip() != IpAddr::V6(Ipv6Addr::LOCALHOST)
     {
         return None;
     }
-    rules
-        .borrow()
+    let state = rules.borrow();
+    if let Some(rule) = state
+        .rules
         .iter()
         .find(|r| r.protocol == protocol && r.port == destination.port())
-        .cloned()
+    {
+        return Some(rule.clone());
+    }
+    let host = state.host?;
+    if destination.port() == 0 {
+        return None;
+    }
+    let ip = match destination.ip() {
+        IpAddr::V4(_) => IpAddr::V4(host.v4),
+        IpAddr::V6(_) => IpAddr::V6(host.v6),
+    };
+    Some(ServiceForward {
+        protocol,
+        port: destination.port(),
+        target: SocketAddr::new(ip, destination.port()),
+        http: None,
+    })
 }
 
 async fn read_address(socket: &mut TcpStream) -> io::Result<SocketAddr> {
@@ -339,7 +389,7 @@ mod tests {
                     }
                 }
             }));
-            let gateway = Gateway::start(&[]).await.unwrap();
+            let gateway = Gateway::start(&[], None).await.unwrap();
             let first: SocketAddr = "127.0.0.1:18080".parse().unwrap();
             let second: SocketAddr = "[::1]:18081".parse().unwrap();
             assert!(connect(&gateway, first).await.is_err());
@@ -398,7 +448,7 @@ mod tests {
                     server.send_to(&buf[..n], peer).await.unwrap();
                 }
             }));
-            let gateway = Gateway::start(&[]).await.unwrap();
+            let gateway = Gateway::start(&[], None).await.unwrap();
             let control = TcpStream::connect(gateway.address).await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let local = socket.local_addr().unwrap();
@@ -449,5 +499,115 @@ mod tests {
         })
         .await
         .expect("UDP gateway fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn host_inbound_forwards_same_port_and_respects_explicit_rules() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = listener.local_addr().unwrap();
+            let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+                let mut clients = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        accepted = listener.accept() => {
+                            let (mut socket, _) = accepted.unwrap();
+                            clients.spawn(async move {
+                                let (mut input, mut output) = socket.split();
+                                let _ = tokio::io::copy(&mut input, &mut output).await;
+                            });
+                        }
+                        _ = clients.join_next(), if !clients.is_empty() => {}
+                    }
+                }
+            }));
+
+            let host = HostInbound {
+                v4: Ipv4Addr::LOCALHOST,
+                v6: Ipv6Addr::LOCALHOST,
+            };
+
+            let closed = Gateway::start(&[], None).await.unwrap();
+            assert!(connect(&closed, target).await.is_err());
+
+            let unused_port = {
+                let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                probe.local_addr().unwrap().port()
+            };
+            let explicit = ServiceForward {
+                protocol: ForwardProtocol::Tcp,
+                port: unused_port,
+                target,
+                http: None,
+            };
+            let open = Gateway::start(&[explicit], Some(host)).await.unwrap();
+
+            let mut via_default = connect(&open, target).await.unwrap();
+            echo(&mut via_default).await;
+
+            let mapped_dest = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), unused_port);
+            let mut via_rule = connect(&open, mapped_dest).await.unwrap();
+            echo(&mut via_rule).await;
+
+            open.apply(&[]);
+            let mut still_open = connect(&open, target).await.unwrap();
+            echo(&mut still_open).await;
+
+            assert!(
+                connect(
+                    &open,
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), target.port()),
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                connect(&open, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                    .await
+                    .is_err()
+            );
+        })
+        .await
+        .expect("host inbound TCP fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn host_inbound_forwards_udp_when_enabled() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = server.local_addr().unwrap();
+            let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+                let mut buf = [0; 64];
+                loop {
+                    let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+                    server.send_to(&buf[..n], peer).await.unwrap();
+                }
+            }));
+
+            let host = HostInbound {
+                v4: Ipv4Addr::LOCALHOST,
+                v6: Ipv6Addr::LOCALHOST,
+            };
+            let gateway = Gateway::start(&[], Some(host)).await.unwrap();
+            let control = TcpStream::connect(gateway.address).await.unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let local = socket.local_addr().unwrap();
+            let relay = SocksDatagram::associate(
+                control,
+                socket,
+                Some(Auth::new("xrose", gateway.password.0.clone())),
+                Some(local),
+            )
+            .await
+            .unwrap();
+
+            relay.send_to(b"udp-in", target).await.unwrap();
+            let mut buf = [0; 64];
+            let (n, source) = relay.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"udp-in");
+            assert_eq!(source, async_socks5::AddrKind::Ip(target));
+        })
+        .await
+        .expect("host inbound UDP fixture timed out");
     }
 }

@@ -1133,7 +1133,12 @@ impl Backend {
             &secret,
             (bridge.port(), &password.0),
         )?;
-        let services = super::service_gateway::Gateway::start(&p.service_forwards).await?;
+        let services = super::service_gateway::Gateway::start(
+            &p.service_forwards,
+            (with_interface && p.tailscale.allow_inbound)
+                .then(super::service_gateway::HostInbound::tailscale),
+        )
+        .await?;
         crate::adapters::singbox::allow_mesh_services(
             &mut config,
             services.address,

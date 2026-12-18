@@ -108,6 +108,16 @@ fn network_for(mesh: &MeshSnapshot, listener: IpAddr, remote: IpAddr) -> Option<
     })
 }
 
+/// TailRemote direct mode is reachable over Tailscale only through inbound access or an explicit forward.
+fn tailremote_reachable(profile: &crate::mesh::MeshProfileView, port: u16) -> bool {
+    profile.provider != MeshProvider::Tailscale
+        || profile.tailscale.allow_inbound
+        || profile
+            .service_forwards
+            .iter()
+            .any(|r| r.protocol == crate::mesh::ForwardProtocol::Tcp && r.port == port)
+}
+
 fn listen(listener: TcpListener, ip: IpAddr, weak: Weak<Inner>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let permits = Arc::new(tokio::sync::Semaphore::new(12));
@@ -131,12 +141,16 @@ fn listen(listener: TcpListener, ip: IpAddr, weak: Weak<Inner>) -> JoinHandle<()
             {
                 let tr = inner.tailremote.read();
                 if tr.running && (tr.url.is_some() || tr.direct_enabled) {
-                    hello.tailremote_port = tr.port.or(Some(if tr.direct_enabled {
+                    let port = tr.port.unwrap_or(if tr.direct_enabled {
                         crate::tailremote::DEFAULT_DIRECT_PORT
                     } else {
                         crate::tailremote::DEFAULT_PORT
-                    }));
-                    hello.tailremote_direct = tr.url.is_none() && tr.direct_enabled;
+                    });
+                    let direct = tr.url.is_none() && tr.direct_enabled;
+                    if !direct || tailremote_reachable(p, port) {
+                        hello.tailremote_port = Some(port);
+                        hello.tailremote_direct = direct;
+                    }
                 }
             }
             let relay_password = ip.is_loopback().then(|| inner.mesh.sync_password.clone());
@@ -335,8 +349,11 @@ impl AppService {
 
 #[cfg(test)]
 mod tests {
-    use super::{network_for, targets};
-    use crate::mesh::{MeshPeer, MeshPhase, MeshProvider, MeshRuntimeView, MeshSnapshot};
+    use super::{network_for, tailremote_reachable, targets};
+    use crate::mesh::{
+        ForwardProtocol, MeshPeer, MeshPhase, MeshProfile, MeshProvider, MeshRuntimeView,
+        MeshSnapshot, ServiceForward,
+    };
     #[test]
     fn peer_discovery_requires_a_live_overlay_and_uses_its_local_source() {
         let easy = MeshRuntimeView {
@@ -384,5 +401,41 @@ mod tests {
         mesh.networks[1].phase = MeshPhase::Disconnected;
         assert!(targets(&mesh).is_empty());
         assert!(network_for(&mesh, address("127.0.0.1"), address("127.0.0.1")).is_none());
+    }
+
+    #[test]
+    fn tailremote_reachability_follows_tailscale_inbound_policy() {
+        let easy = MeshProfile {
+            provider: MeshProvider::EasyTier,
+            ..Default::default()
+        }
+        .summary();
+        assert!(tailremote_reachable(&easy, 7444));
+
+        let mut ts = MeshProfile {
+            provider: MeshProvider::Tailscale,
+            ..Default::default()
+        };
+        assert!(!tailremote_reachable(&ts.summary(), 7444));
+
+        ts.service_forwards.push(ServiceForward {
+            protocol: ForwardProtocol::Udp,
+            port: 7444,
+            target: "127.0.0.1:7444".parse().unwrap(),
+            http: None,
+        });
+        assert!(!tailremote_reachable(&ts.summary(), 7444));
+
+        ts.service_forwards.push(ServiceForward {
+            protocol: ForwardProtocol::Tcp,
+            port: 7444,
+            target: "127.0.0.1:7444".parse().unwrap(),
+            http: None,
+        });
+        assert!(tailremote_reachable(&ts.summary(), 7444));
+
+        ts.service_forwards.clear();
+        ts.tailscale.allow_inbound = true;
+        assert!(tailremote_reachable(&ts.summary(), 7444));
     }
 }

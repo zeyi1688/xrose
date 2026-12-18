@@ -19,6 +19,8 @@ pub struct TailscaleOptions {
     pub auth_key: super::MeshSecret,
     pub ephemeral: bool,
     pub advertise_tags: Vec<String>,
+    /// Reach services bound to all host interfaces from tailnet peers.
+    pub allow_inbound: bool,
     pub ssh_server: TailscaleSshServerOptions,
     pub taildrop_directory: String,
     pub listen_port: u16,
@@ -37,6 +39,7 @@ pub struct TailscaleOptionsView {
     pub has_auth_key: bool,
     pub ephemeral: bool,
     pub advertise_tags: Vec<String>,
+    pub allow_inbound: bool,
     pub ssh_server: TailscaleSshServerOptions,
     pub taildrop_directory: String,
     pub listen_port: u16,
@@ -138,6 +141,7 @@ impl TailscaleOptions {
             has_auth_key: !self.auth_key.0.is_empty(),
             ephemeral: self.ephemeral,
             advertise_tags: self.advertise_tags.clone(),
+            allow_inbound: self.allow_inbound,
             ssh_server: self.ssh_server.clone(),
             taildrop_directory: self.taildrop_directory.clone(),
             listen_port: self.listen_port,
@@ -293,5 +297,33 @@ impl TailscaleOptions {
         }
         let _ = self.parse_control_proxy()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::{MeshProfile, MeshProvider};
+
+    #[test]
+    fn allow_inbound_defaults_to_false_for_legacy_json() {
+        let opts: TailscaleOptions = serde_json::from_str("{}").unwrap();
+        assert!(!opts.allow_inbound);
+
+        let profile: MeshProfile =
+            serde_json::from_str(r#"{"provider":"tailscale","tailscale":{"ephemeral":true}}"#)
+                .unwrap();
+        assert_eq!(profile.provider, MeshProvider::Tailscale);
+        assert!(profile.tailscale.ephemeral);
+        assert!(!profile.tailscale.allow_inbound);
+    }
+
+    #[test]
+    fn summary_preserves_allow_inbound() {
+        let opts = TailscaleOptions {
+            allow_inbound: true,
+            ..Default::default()
+        };
+        assert!(opts.summary().allow_inbound);
     }
 }

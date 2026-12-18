@@ -115,6 +115,7 @@ pub(crate) struct MeshForm {
     et_rule_src_groups: Entity<InputState>,
     et_rule_dst_groups: Entity<InputState>,
     tailscale: TailscaleSshServerOptions,
+    ts_allow_inbound: bool,
     ts_ephemeral: bool,
     has_saved_auth_key: bool,
     clear_auth_key: bool,
@@ -185,6 +186,7 @@ impl MeshForm {
             et_rule_src_groups: super::text_input(window, cx, "admins"),
             et_rule_dst_groups: super::text_input(window, cx, "servers"),
             tailscale: Default::default(),
+            ts_allow_inbound: true,
             ts_ephemeral: false,
             has_saved_auth_key: false,
             clear_auth_key: false,
@@ -349,6 +351,7 @@ impl MeshForm {
         self.et_rule_stateful = false;
 
         self.tailscale = profile.tailscale.ssh_server.clone();
+        self.ts_allow_inbound = profile.tailscale.allow_inbound;
         self.ts_ephemeral = profile.tailscale.ephemeral;
         self.has_saved_auth_key = profile.tailscale.has_auth_key;
         self.clear_auth_key = false;
@@ -539,6 +542,7 @@ impl MeshForm {
                 auth_key: MeshSecret(auth_key_raw.clone()),
                 ephemeral: self.ts_ephemeral,
                 advertise_tags: list(&self.ts_tags),
+                allow_inbound: self.ts_allow_inbound,
                 ssh_server: self.tailscale.clone(),
                 taildrop_directory: value(&self.ts_taildrop_dir),
                 listen_port,
@@ -1066,6 +1070,9 @@ impl AppView {
             window,
             cx,
         );
+        if !self.mesh_form.editing {
+            self.mesh_form.ts_allow_inbound = true;
+        }
         self.mesh_form.connect_on_startup = self
             .snapshot
             .settings
