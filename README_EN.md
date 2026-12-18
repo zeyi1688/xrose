@@ -266,3 +266,4 @@ The technical documentation below is currently maintained in Chinese:
 
 - Xrose is licensed under **GPL-3.0-or-later**; see [LICENSE](LICENSE).
 - Built with GPUI / GPUI Kit (Apache-2.0). External proxy cores (`sing-box`, `Xray-core`), mesh components (`EasyTier`, `Tailscale`), and preset rule sets remain governed by their respective upstream open-source licenses.
+- Community link: [LINUX DO](https://linux.do/)

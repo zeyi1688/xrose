@@ -81,6 +81,10 @@ pub(super) struct TasksTriggerSummary {
     pub finished_count: usize,
 }
 
+pub(super) fn should_show_tasks_trigger(tasks: &[BackgroundTask]) -> bool {
+    !tasks.is_empty()
+}
+
 pub(super) fn summarize_tasks(tasks: &[BackgroundTask]) -> TasksTriggerSummary {
     let mut summary = TasksTriggerSummary {
         active_count: 0,
@@ -249,6 +253,9 @@ impl AppView {
                             let _ = clear_view.update(cx, |this, cx| {
                                 this.service.clear_finished_tasks();
                                 this.refresh_snapshot();
+                                if this.snapshot.tasks.is_empty() {
+                                    this.tasks_popover_open = false;
+                                }
                                 cx.notify();
                             });
                         }),
@@ -473,6 +480,21 @@ fn mask_task_text(text: &str, suffixes: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tasks_trigger_hides_only_when_active_and_history_are_both_empty() {
+        assert!(!should_show_tasks_trigger(&[]));
+        assert!(should_show_tasks_trigger(&[BackgroundTask {
+            id: "running".into(),
+            phase: TaskPhase::Running,
+            ..Default::default()
+        }]));
+        assert!(should_show_tasks_trigger(&[BackgroundTask {
+            id: "done".into(),
+            phase: TaskPhase::Completed,
+            ..Default::default()
+        }]));
+    }
 
     #[test]
     fn summarize_tasks_counts_active_finished_and_failed() {

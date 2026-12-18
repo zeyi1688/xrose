@@ -833,6 +833,31 @@ fn empty_tile_value(p: &Palette) -> Div {
     div().text_sm().text_color(p.muted_fg).py_1().child("—")
 }
 
+const PEER_COMPACT_BADGE_THRESHOLD: usize = 4;
+
+fn peer_title_tag_count(
+    peer: &xrose_core::mesh::MeshPeer,
+    provider: MeshProvider,
+    has_subnets: bool,
+    has_probe: bool,
+) -> usize {
+    usize::from(peer.xrose.is_some())
+        + usize::from(peer.offers_exit)
+        + usize::from(has_subnets)
+        + usize::from(provider == MeshProvider::Tailscale && peer.tailscale_ssh)
+        + usize::from(
+            peer.xrose
+                .as_ref()
+                .and_then(|x| x.tailremote_port)
+                .is_some(),
+        )
+        + usize::from(has_probe)
+}
+
+fn should_compact_peer_badges(window_compact: bool, tag_count: usize) -> bool {
+    window_compact || tag_count > PEER_COMPACT_BADGE_THRESHOLD
+}
+
 fn peer_capability_badge(
     id: SharedString,
     icon: IconName,
@@ -1886,6 +1911,10 @@ impl AppView {
             }
             subnets.sort();
             subnets.dedup();
+            let compact_badges = should_compact_peer_badges(
+                compact,
+                peer_title_tag_count(peer, provider, !subnets.is_empty(), probe.is_some()),
+            );
 
             let menu = menus::builder(
                 cx.entity().downgrade(),
@@ -2099,7 +2128,7 @@ impl AppView {
                                                     )),
                                                     IconName::Globe,
                                                     tr(lang, "出口节点", "Exit node"),
-                                                    compact,
+                                                    compact_badges,
                                                     p,
                                                 ))
                                             })
@@ -2110,7 +2139,7 @@ impl AppView {
                                                     )),
                                                     IconName::Route,
                                                     tr(lang, "子网路由", "Subnets"),
-                                                    compact,
+                                                    compact_badges,
                                                     p,
                                                 ))
                                             })
@@ -2124,7 +2153,7 @@ impl AppView {
                                                         )),
                                                         IconName::Terminal,
                                                         SharedString::from("Tailscale SSH"),
-                                                        compact,
+                                                        compact_badges,
                                                         p,
                                                     ))
                                                 },
@@ -2141,7 +2170,7 @@ impl AppView {
                                                         )),
                                                         IconName::Monitor,
                                                         tr(lang, "远程桌面", "Remote Desktop"),
-                                                        compact,
+                                                        compact_badges,
                                                         p,
                                                     ))
                                                 },
@@ -3133,6 +3162,43 @@ mod card_tab_tests {
         assert_eq!(secondary_tile_columns(4, false), 3);
         assert_eq!(secondary_tile_columns(2, true), 1);
         assert_eq!(secondary_tile_columns(3, true), 1);
+    }
+
+    #[test]
+    fn mesh_peer_badges_compact_when_more_than_four_tags() {
+        use super::{peer_title_tag_count, should_compact_peer_badges};
+        use xrose_core::mesh::{MeshPeer, MeshProvider, sync};
+
+        let mut peer = MeshPeer {
+            offers_exit: true,
+            tailscale_ssh: true,
+            xrose: Some(sync::Hello {
+                version: "0.6.1".into(),
+                os: "linux".into(),
+                subnets: Vec::new(),
+                open_share: false,
+                tailremote_port: None,
+                tailremote_direct: false,
+            }),
+            ..Default::default()
+        };
+        // Xrose + exit + subnets + Tailscale SSH = 4 tags -> keep text badges on wide window.
+        let four_tags = peer_title_tag_count(&peer, MeshProvider::Tailscale, true, false);
+        assert_eq!(four_tags, 4);
+        assert!(!should_compact_peer_badges(false, four_tags));
+        assert!(should_compact_peer_badges(true, four_tags));
+
+        // Adding TailRemote reaches 5 tags (> 4) -> compact capability badges to icons.
+        peer.xrose.as_mut().unwrap().tailremote_port = Some(8443);
+        let five_tags = peer_title_tag_count(&peer, MeshProvider::Tailscale, true, false);
+        assert_eq!(five_tags, 5);
+        assert!(should_compact_peer_badges(false, five_tags));
+
+        // Four base tags plus transient probe pill also reaches 5 tags.
+        peer.xrose.as_mut().unwrap().tailremote_port = None;
+        let with_probe = peer_title_tag_count(&peer, MeshProvider::Tailscale, true, true);
+        assert_eq!(with_probe, 5);
+        assert!(should_compact_peer_badges(false, with_probe));
     }
 
     #[test]

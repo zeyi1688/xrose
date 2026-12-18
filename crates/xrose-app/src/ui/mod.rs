@@ -1255,6 +1255,9 @@ impl AppView {
             self.service.touch_toasts();
         }
         self.snapshot = self.service.snapshot();
+        if self.snapshot.tasks.is_empty() {
+            self.tasks_popover_open = false;
+        }
         self.sync_diagnostic_rule_defaults();
         if let Some(id) = self.hovered_toast
             && !self
@@ -1354,6 +1357,9 @@ impl AppView {
                 let _ = view.update(cx, |view, cx| {
                     view.snapshot_task = None;
                     view.snapshot = snapshot;
+                    if view.snapshot.tasks.is_empty() {
+                        view.tasks_popover_open = false;
+                    }
                     view.sync_diagnostic_rule_defaults();
                     if let Some(id) = view.hovered_toast
                         && !view
@@ -1922,7 +1928,10 @@ impl AppView {
                                 .bg(p.hairline_border()),
                         )
                     })
-                    .child(self.header_tasks_popover(cx))
+                    .when(
+                        tasks_popover::should_show_tasks_trigger(&self.snapshot.tasks),
+                        |d| d.child(self.header_tasks_popover(cx)),
+                    )
                     .child(self.header_privacy_toggle(cx))
                     .child(WindowControls::new(p)),
             )
