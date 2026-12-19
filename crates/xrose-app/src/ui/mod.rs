@@ -1291,7 +1291,6 @@ impl AppView {
         cx.notify();
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn open_updates_settings(&mut self, cx: &mut Context<Self>) {
         self.navigate(Page::Settings, cx);
         self.settings_tab = settings::SettingsTab::Updates;
@@ -1512,7 +1511,13 @@ impl AppView {
                             .text_color(if active { p.primary } else { p.muted_fg })
                             .when(active, |b| b.bg(p.accent))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.navigate(page, cx);
+                                if page == Page::Settings
+                                    && this.snapshot.settings_update_available()
+                                {
+                                    this.open_updates_settings(cx);
+                                } else {
+                                    this.navigate(page, cx);
+                                }
                             })),
                     )
                 }),
