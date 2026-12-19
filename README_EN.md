@@ -35,7 +35,7 @@
 
 > **Xrose** is an open-source cross-platform desktop client from [Project Xristina](docs/MILESTONE.M1.PROJECT-XRISTINA.md). It is officially pronounced **k'rose** (`/k'ɹəʊz/`), and can also be pronounced **ex-rose** (`/ɛks-ɹəʊz/`).
 
-![Xrose Nodes View](docs/screenshots/nodes.webp)
+![Xrose Nodes View](docs/screenshots/en/nodes.webp)
 
 ## Highlights
 
@@ -62,48 +62,48 @@ Switch between three modes at any time; your nodes, outbound groups, and routing
 
 | Node Health & Reachability | Link Diagnostics |
 | :---: | :---: |
-| ![Node Health Details](docs/screenshots/node-health.webp) | ![Link Diagnostics](docs/screenshots/diagnostics.webp) |
+| ![Node Health Details](docs/screenshots/en/node-health.webp) | ![Link Diagnostics](docs/screenshots/en/diagnostics.webp) |
 
 | Mesh Networking | Live Connections & Traffic Stats |
 | :---: | :---: |
-| ![Mesh Networks](docs/screenshots/mesh.webp) | ![Live Connections](docs/screenshots/connections.webp) |
+| ![Mesh Networks](docs/screenshots/en/mesh.webp) | ![Live Connections](docs/screenshots/en/connections.webp) |
 
 <details>
 <summary>Show all additional screenshots (Direct, Subscriptions, Routing, DNS, Logs, Settings, Tray Flyout, About)</summary>
 
 **Direct Mode**
 
-![Direct Mode](docs/screenshots/direct.webp)
+![Direct Mode](docs/screenshots/en/direct.webp)
 
 **Subscriptions**
 
-![Subscriptions](docs/screenshots/subscriptions.webp)
+![Subscriptions](docs/screenshots/en/subscriptions.webp)
 
 **Routing**
 
-![Routing](docs/screenshots/routing.webp)
+![Routing](docs/screenshots/en/routing.webp)
 
 **DNS**
 
-![DNS](docs/screenshots/dns.webp)
+![DNS](docs/screenshots/en/dns.webp)
 
 **Logs**
 
-![Logs](docs/screenshots/logs.webp)
+![Logs](docs/screenshots/en/logs.webp)
 
 **Settings**
 
-![Settings](docs/screenshots/settings.webp)
+![Settings](docs/screenshots/en/settings.webp)
 
 **Tray Flyout**
 
 <p align="center">
-  <img src="docs/screenshots/tray.webp" width="320" alt="Tray Flyout" />
+  <img src="docs/screenshots/en/tray.webp" width="320" alt="Tray Flyout" />
 </p>
 
 **About**
 
-![About](docs/screenshots/about.webp)
+![About](docs/screenshots/en/about.webp)
 
 </details>
 
