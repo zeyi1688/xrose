@@ -83,6 +83,14 @@ impl ProbeFeedback {
     }
 }
 
+fn taildrop_dir_placeholder(os: &str) -> &'static str {
+    match os {
+        "windows" => r"C:\Users\name\Downloads\Taildrop",
+        "macos" => "/Users/name/Downloads/Taildrop",
+        _ => "/home/name/Downloads/Taildrop",
+    }
+}
+
 pub(crate) struct MeshForm {
     editing: bool,
     advanced_open: bool,
@@ -194,7 +202,11 @@ impl MeshForm {
             clear_control_proxy: false,
             ts_auth_key: cx.new(|cx| InputState::new(window, cx).masked(true)),
             ts_tags: super::text_input(window, cx, "tag:server"),
-            ts_taildrop_dir: super::text_input(window, cx, "/var/tmp/taildrop"),
+            ts_taildrop_dir: super::text_input(
+                window,
+                cx,
+                taildrop_dir_placeholder(std::env::consts::OS),
+            ),
             ts_listen_port: super::text_input(window, cx, "41641"),
             ts_relay_port: super::text_input(window, cx, "40000"),
             ts_relay_endpoints: super::text_input(window, cx, "203.0.113.10:40000"),
@@ -3268,5 +3280,21 @@ mod card_tab_tests {
         assert!(!masked.contains("203.0.113.15"));
         assert!(masked.contains("203.*.*.*:22022"));
         assert!(masked.contains("AllowedIPs = 10.*.*.*/24, 10.*.*.*/24"));
+    }
+
+    #[test]
+    fn taildrop_dir_placeholder_matches_platform() {
+        assert_eq!(
+            super::taildrop_dir_placeholder("windows"),
+            r"C:\Users\name\Downloads\Taildrop"
+        );
+        assert_eq!(
+            super::taildrop_dir_placeholder("macos"),
+            "/Users/name/Downloads/Taildrop"
+        );
+        assert_eq!(
+            super::taildrop_dir_placeholder("linux"),
+            "/home/name/Downloads/Taildrop"
+        );
     }
 }
