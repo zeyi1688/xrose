@@ -19,6 +19,11 @@ static READY: AtomicBool = AtomicBool::new(false);
 static WATCHER_OFFLINE: AtomicBool = AtomicBool::new(false);
 static ANCHOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
+const TRAY_ICON_SIZE: u32 = 32;
+// Reserve transparent margin around the nearly full-bleed tray asset so it
+// matches the visual weight of KDE Plasma / Breeze tray icons (~16px in 22px).
+const TRAY_GLYPH_SIZE: u32 = 24;
+
 struct Item {
     language: Language,
     status_line: String,
@@ -35,8 +40,8 @@ impl ksni::Tray for Item {
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         vec![ksni::Icon {
-            width: 32,
-            height: 32,
+            width: TRAY_ICON_SIZE as i32,
+            height: TRAY_ICON_SIZE as i32,
             // StatusNotifierItem uses network-order ARGB, with straight alpha.
             data: self.pixmap.clone(),
         }]
@@ -91,8 +96,13 @@ impl ksni::Tray for Item {
 }
 
 fn tray_pixmap(glyph: TrayGlyph) -> Vec<u8> {
-    glyph
-        .raster(32)
+    let inner = glyph.raster(TRAY_GLYPH_SIZE);
+    let mut canvas = image::RgbaImage::new(TRAY_ICON_SIZE, TRAY_ICON_SIZE);
+    let offset = (TRAY_ICON_SIZE - TRAY_GLYPH_SIZE) / 2;
+    for (x, y, p) in inner.enumerate_pixels() {
+        canvas.put_pixel(x + offset, y + offset, *p);
+    }
+    canvas
         .pixels()
         .flat_map(|p| {
             let a = u16::from(p[3]);
@@ -307,5 +317,39 @@ mod tests {
                 Some((px(margins.0), px(margins.1), px(margins.2), px(margins.3)))
             );
         }
+    }
+
+    #[test]
+    fn tray_pixmap_centers_glyph_with_transparent_margin() {
+        let status = xrose_core::service::TrayStatus {
+            language: Language::Zh,
+            core: xrose_core::model::CoreKind::SingBox,
+            phase: xrose_core::core::ProcessPhase::Stopped,
+            indicator: xrose_core::service::TrayIndicator::Idle,
+            easytier: xrose_core::mesh::MeshPhase::Disconnected,
+            tailscale: xrose_core::mesh::MeshPhase::Disconnected,
+            show_speed: false,
+            show_indicator: true,
+            up_speed: 0,
+            down_speed: 0,
+            total_bytes: 0,
+            unfixed_failed_connections: 0,
+        };
+        let pixmap = tray_pixmap(TrayGlyph::new(&status, true));
+        let side = TRAY_ICON_SIZE as usize;
+        let margin = ((TRAY_ICON_SIZE - TRAY_GLYPH_SIZE) / 2) as usize;
+        assert_eq!(pixmap.len(), side * side * 4);
+        let mut inner_ink = 0usize;
+        for y in 0..side {
+            for x in 0..side {
+                let alpha = pixmap[(y * side + x) * 4];
+                if x < margin || x >= side - margin || y < margin || y >= side - margin {
+                    assert_eq!(alpha, 0, "expected transparent margin at ({x}, {y})");
+                } else if alpha > 0 {
+                    inner_ink += 1;
+                }
+            }
+        }
+        assert!(inner_ink > 0);
     }
 }
