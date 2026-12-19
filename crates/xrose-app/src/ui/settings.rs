@@ -350,14 +350,12 @@ impl AppView {
     fn settings_appearance_card(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let settings = self.snapshot.settings.clone();
+        let backdrop_available = backdrop_setting_available();
         card(&p)
             .child(section_title(
                 &p,
                 self.tr("外观", "Appearance"),
-                self.tr(
-                    "语言、主题、窗口材质与动效",
-                    "Language, theme, window material and motion",
-                ),
+                appearance_description(self.lang(), backdrop_available),
             ))
             .child(setting_row(
                 &p,
@@ -421,7 +419,7 @@ impl AppView {
                     this.sync(cx);
                 })),
             ))
-            .when(backdrop_setting_available(), |card| {
+            .when(backdrop_available, |card| {
                 let choices = backdrop_choices();
                 let selected = choices
                     .iter()
@@ -2836,6 +2834,18 @@ fn backdrop_setting_available() -> bool {
     return cfg!(any(windows, target_os = "macos"));
 }
 
+fn appearance_description(lang: Language, backdrop_available: bool) -> SharedString {
+    if backdrop_available {
+        super::tr(
+            lang,
+            "语言、主题、窗口材质与动效",
+            "Language, theme, window material and motion",
+        )
+    } else {
+        super::tr(lang, "语言、主题与动效", "Language, theme and motion")
+    }
+}
+
 fn backdrop_choices() -> Vec<(BackdropStyle, &'static str, &'static str)> {
     let mut choices = vec![(BackdropStyle::Auto, "自动", "Auto")];
     if cfg!(windows) {
@@ -2923,5 +2933,25 @@ mod tests {
         assert_eq!(style.display, Some(Display::Block));
         assert_eq!(style.size.width, Some(relative(1.).into()));
         assert_eq!(style.min_size.width, Some(px(0.).into()));
+    }
+
+    #[test]
+    fn appearance_description_omits_window_material_when_unavailable() {
+        assert_eq!(
+            super::appearance_description(Language::Zh, true).as_ref(),
+            "语言、主题、窗口材质与动效"
+        );
+        assert_eq!(
+            super::appearance_description(Language::En, true).as_ref(),
+            "Language, theme, window material and motion"
+        );
+        assert_eq!(
+            super::appearance_description(Language::Zh, false).as_ref(),
+            "语言、主题与动效"
+        );
+        assert_eq!(
+            super::appearance_description(Language::En, false).as_ref(),
+            "Language, theme and motion"
+        );
     }
 }
