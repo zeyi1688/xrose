@@ -233,8 +233,8 @@ impl AppView {
                     )
                     .child({
                         let prefix = self.tr(
-                            "Xrose 的诞生要感谢 DeepSeek 构建的第一版 MVP，与 Gemini Argon 进行的头脑风暴和 GPT-6 Astra 的孜孜不倦。",
-                            "Xrose owes its beginnings to the first MVP built by DeepSeek, the brainstorming sessions with Gemini Argon, and the tireless efforts of GPT-6 Astra. ",
+                            "Xrose 的诞生要感谢 DeepSeek 构建的第一版 MVP，与 Gemini 进行的头脑风暴和 GPT 的孜孜不倦。",
+                            "Xrose owes its beginnings to the first MVP built by DeepSeek, the brainstorming sessions with Gemini, and the tireless efforts of GPT. ",
                         );
                         let note = self.tr(
                             "是的，Claude 不在此列。",
