@@ -75,7 +75,7 @@ Xrose：桌面端代理客户端 GUI，内核可选 sing-box / Xray。页面：�
   --data-up:   hsl(262 83% 58%);   /* #7c3bed ⚠K24 */
 
   /* 侧栏（有模糊背景时） */
-  --sidebar: hsl(210 30% 98% / .28);  /* 无模糊背景（纯色）时浅色使用 #c5e1ec、深色使用 --surface；Windows Mica 为透明；Linux Wayland 模糊为 --surface 87% 不透明度 */
+  --sidebar: hsl(210 30% 98% / .28);  /* 无模糊背景（纯色）时浅色使用 #c5e1ec、深色使用 --surface；Windows Mica 为透明；macOS 与 Linux Wayland 模糊共用相同透明度 */
 }
 ```
 
@@ -526,7 +526,7 @@ new Intl.RelativeTimeFormat(locale, { numeric: 'auto' }).format(-3, 'minute') //
 | 常驻入口术语 | 菜单栏 | 系统托盘 | 系统托盘 |
 | 字体回退 | SF / PingFang | Segoe UI / Microsoft YaHei UI | system-ui |
 
-- Wayland 的模糊表面使用主题面板色（87% 不透明度），保持侧栏和浮窗文字在不同壁纸上的可读性。KWin 主窗口的模糊区域从侧栏可见边缘开始，浮窗的模糊区域与内容使用相同的圆角。支持层壳协议时，托盘浮窗在点击图标所在的面板边缘展开。
+- Wayland 的模糊表面与 macOS 使用相同的 `--sidebar` 半透明着色与透明度。KWin 主窗口的模糊区域从侧栏可见边缘开始，浮窗的模糊区域与内容使用相同的圆角。支持层壳协议时，托盘浮窗在点击图标所在的面板边缘展开。
 - 平台独有选项（`窗口材质`、`菜单栏显示网速`）：不支持的平台**隐藏**，不要显示后禁用。
 - 关闭窗口的设置在 macOS 上称为「关闭到菜单栏」，在有托盘的其他平台称为「关闭到系统托盘」。KDE 开启此项后，点击 × 隐藏主窗口并移除任务栏窗口条目，「显示主窗口」恢复原页面。最小化按钮保留任务栏条目。 `⚠K19`
 - 窗口材质选项的值要映射到各平台实际能力，不能把 macOS 词汇（毛玻璃）直接用于 Windows。

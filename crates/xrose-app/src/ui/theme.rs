@@ -76,10 +76,6 @@ pub fn interaction_tint(dark: bool) -> Hsla {
     }
 }
 
-// Wayland blur filters the pixels behind the surface without adding a system tint.
-#[cfg(target_os = "linux")]
-const WAYLAND_SURFACE_ALPHA: f32 = 0.87;
-
 impl Palette {
     /// Solid backdrop color used when window material is set to Solid or blur is unavailable.
     pub(crate) fn solid_backdrop(&self) -> Hsla {
@@ -90,9 +86,9 @@ impl Palette {
         }
     }
 
-    /// Mica and macOS vibrancy supply their own tint through a clear sidebar.
-    /// Acrylic and vibrancy over a bright wallpaper get a theme-matched tint so
-    /// dark mode stays dark.
+    /// Mica supplies its own tint through a clear sidebar.
+    /// macOS vibrancy and Linux Wayland blur share theme-matched translucency so
+    /// light and dark sidebars keep consistent opacity across platforms.
     pub fn sidebar(&self) -> Hsla {
         if !crate::window_effects::blur_backdrop() {
             return self.solid_backdrop();
@@ -100,9 +96,6 @@ impl Palette {
         if crate::window_effects::uses_mica() {
             return gpui_kit::hsla(0., 0., 0., 0.);
         }
-        #[cfg(target_os = "linux")]
-        return self.panel.opacity(WAYLAND_SURFACE_ALPHA);
-        #[cfg(not(target_os = "linux"))]
         if self.is_dark {
             hsl(220., 0.18, 0.08).opacity(0.62)
         } else {
